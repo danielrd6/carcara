@@ -5,29 +5,50 @@ linear regression. Written in Rust with FLTK,
 it needs no GPU and has no runtime to install. The release executable is about
 1.4 MB and uses about 16 MB of RAM.
 
-## Building on Windows 10
+## Getting the Windows program
+
+GitHub Actions builds `carcara.exe` on every push (`.github/workflows/build.yml`):
+
+* **Latest build:** open the repository's *Actions* tab, pick the latest run
+  of *build*, and download the `carcara-windows-x86_64` artifact (a zip with
+  `carcara.exe`). Artifacts need a GitHub login and expire after 90 days.
+* **Releases:** pushing a tag such as `v0.1.0` also publishes a GitHub
+  Release with `carcara.exe` attached, downloadable by anyone:
+
+  ```
+  git tag v0.1.0
+  git push origin v0.1.0
+  ```
+
+The exe has the Microsoft C runtime linked in, so it runs on a plain Windows 10
+install: copy the single file to the lab machines. Being unsigned, it may
+trigger a SmartScreen warning ("More info → Run anyway").
+
+## Building it yourself
+
+On Windows 10 or 11:
 
 1. Install Rust from <https://rustup.rs> (the default MSVC toolchain). If the
    installer asks for the *Visual Studio C++ Build Tools*, accept.
-2. In this folder:
+2. In this folder, either:
 
    ```
    cargo build --release --features bundled
    ```
 
-   `bundled` downloads prebuilt FLTK libraries. Without it, FLTK is compiled
-   from source, which also needs CMake and Ninja installed.
-3. The program is `target\release\carcara.exe`. Copy that single file to the
-   lab machines.
+   which downloads prebuilt FLTK libraries (quickest; the exe needs the Visual
+   C++ Redistributable, `VCRUNTIME140.dll`, on the machines that run it), or
+   the same self-contained build as GitHub Actions, which compiles FLTK from
+   source and needs CMake:
 
-If a lab machine reports a missing `VCRUNTIME140.dll`, install the Microsoft
-Visual C++ Redistributable there, or build a fully static exe (from source,
-CMake required):
+   ```
+   set RUSTFLAGS=-C target-feature=+crt-static
+   cargo build --release --features static-crt
+   ```
+3. The program is `target\release\carcara.exe`.
 
-```
-set RUSTFLAGS=-C target-feature=+crt-static
-cargo build --release
-```
+On Linux (Debian/Ubuntu), install the X11/Pango development packages listed
+in the workflow file, then `cargo build --release`.
 
 Run the tests with `cargo test`.
 

@@ -11,6 +11,10 @@ png = "0.18.1"
 # Download prebuilt FLTK libraries instead of compiling FLTK with CMake.
 # Easiest route on Windows: cargo build --release --features bundled
 bundled = ["fltk/fltk-bundled"]
+# Link the Microsoft C runtime into the Windows exe, so lab machines don't need
+# the Visual C++ Redistributable. Use together with
+# RUSTFLAGS="-C target-feature=+crt-static" (see .github/workflows/build.yml).
+static-crt = ["fltk/static-msvcrt"]
 
 [profile.release]
 opt-level = 3
