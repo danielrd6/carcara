@@ -495,13 +495,14 @@ fn build_menu(st: &St, ui: &Ui) {
             refresh(&s, &mut ui);
         });
     };
-    let ctrl = Shortcut::Ctrl;
+    // ⌘ on macOS, Ctrl on Windows and Linux
+    let cmd = Shortcut::Command;
     let n = MenuFlag::Normal;
     let div = MenuFlag::MenuDivider;
     let f = |item: &str| format!("{}/{}", t.m_file, item);
     let e = |item: &str| format!("{}/{}", t.m_edit, item);
 
-    add(&mut menu, f(t.m_new), ctrl | 'n', n, |s, _| {
+    add(&mut menu, f(t.m_new), cmd | 'n', n, |s, _| {
         if confirm_discard(s) {
             s.sheet.clear();
             s.file = None;
@@ -510,31 +511,31 @@ fn build_menu(st: &St, ui: &Ui) {
             s.redo.clear();
         }
     });
-    add(&mut menu, f(t.m_open), ctrl | 'o', n, |s, _| open(s));
-    add(&mut menu, f(t.m_save), ctrl | 's', n, |s, _| save(s, false));
-    add(&mut menu, f(t.m_save_as), ctrl | Shortcut::Shift | 's', div, |s, _| save(s, true));
-    add(&mut menu, f(t.m_quit), ctrl | 'q', n, |s, ui| {
+    add(&mut menu, f(t.m_open), cmd | 'o', n, |s, _| open(s));
+    add(&mut menu, f(t.m_save), cmd | 's', n, |s, _| save(s, false));
+    add(&mut menu, f(t.m_save_as), cmd | Shortcut::Shift | 's', div, |s, _| save(s, true));
+    add(&mut menu, f(t.m_quit), cmd | 'q', n, |s, ui| {
         if confirm_discard(s) {
             ui.win.hide();
             app::quit(); // also closes any graph windows
         }
     });
-    add(&mut menu, e(t.m_undo), ctrl | 'z', n, |s, _| s.undo_redo(true));
-    add(&mut menu, e(t.m_redo), ctrl | 'y', div, |s, _| s.undo_redo(false));
-    add(&mut menu, e(t.m_cut), ctrl | 'x', n, |s, _| copy(s, true));
-    add(&mut menu, e(t.m_copy), ctrl | 'c', n, |s, _| copy(s, false));
+    add(&mut menu, e(t.m_undo), cmd | 'z', n, |s, _| s.undo_redo(true));
+    add(&mut menu, e(t.m_redo), cmd | 'y', div, |s, _| s.undo_redo(false));
+    add(&mut menu, e(t.m_cut), cmd | 'x', n, |s, _| copy(s, true));
+    add(&mut menu, e(t.m_copy), cmd | 'c', n, |s, _| copy(s, false));
     {
         let table = ui.table.clone();
-        menu.add(&e(t.m_paste), ctrl | 'v', n, move |_| app::paste_text(&table));
+        menu.add(&e(t.m_paste), cmd | 'v', n, move |_| app::paste_text(&table));
     }
     add(&mut menu, e(t.m_delete), Shortcut::None, div, |s, _| clear_sel(s));
-    add(&mut menu, e(t.m_fill_down), ctrl | 'd', n, |s, _| fill(s, true));
-    add(&mut menu, e(t.m_fill_right), ctrl | 'r', n, |s, _| fill(s, false));
+    add(&mut menu, e(t.m_fill_down), cmd | 'd', n, |s, _| fill(s, true));
+    add(&mut menu, e(t.m_fill_right), cmd | 'r', n, |s, _| fill(s, false));
 
     {
         let st = st.clone();
         let mut ui = ui.clone();
-        menu.add(&format!("{}/{}", t.m_graph, t.m_new_graph), ctrl | 'g', n, move |_| {
+        menu.add(&format!("{}/{}", t.m_graph, t.m_new_graph), cmd | 'g', n, move |_| {
             let spec = {
                 let Ok(mut s) = st.try_borrow_mut() else { return };
                 end_edit(&mut s, &mut ui, true);
@@ -552,7 +553,7 @@ fn build_menu(st: &St, ui: &Ui) {
     {
         let st = st.clone();
         let mut ui = ui.clone();
-        menu.add(&format!("{}/{}", t.m_analysis, t.m_linreg), ctrl | 'l', n, move |_| {
+        menu.add(&format!("{}/{}", t.m_analysis, t.m_linreg), cmd | 'l', n, move |_| {
             let spec = {
                 let Ok(mut s) = st.try_borrow_mut() else { return };
                 end_edit(&mut s, &mut ui, true);
@@ -874,8 +875,9 @@ fn main() {
                 Event::KeyDown => {
                     let key = app::event_key();
                     let shift = app::is_event_shift();
-                    let ctrl = app::is_event_ctrl();
-                    let jump: i64 = if ctrl { 100_000 } else { 1 };
+                    // jumps use ⌘ on macOS, Ctrl elsewhere (as in Numbers/Excel)
+                    let cmd = app::is_event_command();
+                    let jump: i64 = if cmd { 100_000 } else { 1 };
                     let page = ((t.h() - ROW_H) / ROW_H).max(1) as i64;
                     match key {
                         Key::Up => { move_cur(&mut s, &mut ui, -jump, 0, shift); true }
@@ -885,7 +887,7 @@ fn main() {
                         Key::PageUp => { move_cur(&mut s, &mut ui, -page, 0, shift); true }
                         Key::PageDown => { move_cur(&mut s, &mut ui, page, 0, shift); true }
                         Key::Home => {
-                            let dr = if ctrl { -(s.cur.row as i64) } else { 0 };
+                            let dr = if cmd { -(s.cur.row as i64) } else { 0 };
                             let dc = -(s.cur.col as i64);
                             move_cur(&mut s, &mut ui, dr, dc, shift);
                             true
@@ -905,7 +907,7 @@ fn main() {
                         _ => {
                             let txt = app::event_text();
                             let printable = txt.chars().next().map_or(false, |c| !c.is_control());
-                            if printable && !ctrl && !app::is_event_alt() {
+                            if printable && !cmd && !app::is_event_ctrl() && !app::is_event_alt() {
                                 begin_edit(&mut s, &mut ui, Some(&txt));
                                 true
                             } else {

@@ -54,6 +54,8 @@ Run the tests with `cargo test`.
 
 ## Using the spreadsheet
 
+On macOS, use ⌘ wherever this table says Ctrl.
+
 | Action | Keys |
 |---|---|
 | Edit a cell | just type (replaces), or Enter / F2 / double-click (edits) |
