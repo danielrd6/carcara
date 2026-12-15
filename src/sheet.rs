@@ -609,6 +609,63 @@ mod tests {
         assert_eq!(num(&sh, "E7"), 5.0);
     }
 
+    /// Every example in docs/functions.md must give the result shown there.
+    /// A table row is an example when one cell holds just `=formula` and the
+    /// next cell holds the expected display (text in parentheses = no check).
+    #[test]
+    fn documented_examples() {
+        let doc = include_str!("../docs/functions.md");
+        let section_sheet = |section: &str| -> Sheet {
+            let mut sh = Sheet::new();
+            if section.starts_with("Statistics") {
+                sh.set_many(
+                    [("A1", "t (s)"), ("A2", "2"), ("A3", "4"), ("A4", "4"), ("A5", "6")]
+                        .map(|(c, v)| (r(c), v.to_string())),
+                );
+            } else if section.starts_with("Linear regression") {
+                let y = ["2.9", "5.2", "6.8", "9.3", "10.9", "13.4"];
+                let s = ["0.2", "0.3", "0.2", "0.4", "0.3", "0.5"];
+                let mut items = Vec::new();
+                for i in 0..6 {
+                    items.push((CellRef::new(i + 1, 0), (i + 1).to_string()));
+                    items.push((CellRef::new(i + 1, 1), y[i].to_string()));
+                    items.push((CellRef::new(i + 1, 2), s[i].to_string()));
+                }
+                sh.set_many(items);
+            }
+            sh
+        };
+        let mut section = String::new();
+        let mut checked = 0;
+        for line in doc.lines() {
+            if let Some(h) = line.strip_prefix("## ") {
+                section = h.to_string();
+                continue;
+            }
+            if !line.starts_with('|') {
+                continue;
+            }
+            // no formula on the page contains '|', so splitting on it is safe
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            for w in cells.windows(2) {
+                let (f, expected) = (w[0], w[1]);
+                let is_formula = f.starts_with("`=") && f.ends_with('`') && f.matches('`').count() == 2;
+                if !is_formula || expected.is_empty() || expected.starts_with('(') {
+                    continue;
+                }
+                let formula = &f[1..f.len() - 1];
+                let mut sh = section_sheet(&section);
+                let at = r("Z100");
+                sh.set(at, formula);
+                let got = sh.get(at).display();
+                let want = expected.split_whitespace().next().unwrap();
+                assert_eq!(got, want, "{} (section {})", formula, section);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 45, "number of examples checked in docs/functions.md");
+    }
+
     #[test]
     fn number_format() {
         assert_eq!(formula::format_number(0.1 + 0.2), "0.3");
