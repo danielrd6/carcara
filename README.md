@@ -50,6 +50,15 @@ On Windows 10 or 11:
 On Linux (Debian/Ubuntu), install the X11/Pango development packages listed
 in the workflow file, then `cargo build --release`.
 
+On macOS (with Rust and the Xcode command-line tools installed),
+
+```
+scripts/make-macos-app.sh
+```
+
+builds the program and wraps it as `target/release/carcara.app`, which can be
+double-clicked or dragged to Applications.
+
 Run the tests with `cargo test`.
 
 ## Using the spreadsheet
@@ -107,9 +116,12 @@ Start with `=`. Arguments may be separated with `;` or `,`.
 * Functions: SUM, AVERAGE, MIN, MAX, COUNT, STDEV, STDEVP, VAR, VARP, SQRT,
   ABS, EXP, LN, LOG10, LOG(x; base), SIN, COS, TAN, ASIN, ACOS, ATAN,
   ATAN2(x; y), PI(), RADIANS, DEGREES, POWER, ROUND(x; digits), INT, MOD,
-  SIGN, IF, AND, OR, NOT. Trigonometric functions use radians.
-* Errors: `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#PARSE!`
-  (formula couldn't be read), `#CIRC!` (formula depends on itself).
+  SIGN, IF, AND, OR, NOT, LINFIT. Trigonometric functions use radians.
+* Errors: `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A`,
+  `#PARSE!` (formula couldn't be read), `#CIRC!` (formula depends on itself).
+
+**[docs/functions.md](docs/functions.md)** describes every function, with
+examples, edge cases and error values.
 
 ### Graphs
 *Gráfico → Novo gráfico...* (Ctrl+G) opens a dialog with up to five data sets,
