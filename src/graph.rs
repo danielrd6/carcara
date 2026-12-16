@@ -1186,18 +1186,24 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
 
 // ================================================================ windows
 
-/// An open graph window. Kept in `Ui::graphs` so edits to the sheet redraw it
-/// and a language change relabels it.
+/// A graph and its window. Kept in `Ui::graphs` while the file is open, also
+/// when the window is closed (hidden): the Graph menu shows it again, and it
+/// is saved with the file. Edits to the sheet redraw it and a language change
+/// relabels it.
 #[derive(Clone)]
 pub struct GraphWin {
     pub win: Window,
     pub view: Frame,
     pub spec: Rc<RefCell<PlotSpec>>,
-    /// axes and titles, fit, save image, print | add, edit, remove, up, down
-    buttons: [Button; 9],
+    /// axes and titles, fit, save image, print, delete graph | add, edit,
+    /// remove, up, down
+    buttons: [Button; 10],
     list: HoldBrowser,
     list_label: Frame,
     pub number: usize,
+    /// Called after the graph changes: redraws the main window's title (the
+    /// file now has unsaved changes) and the Graph menu (titles).
+    on_change: Rc<dyn Fn()>,
 }
 
 impl GraphWin {
@@ -1212,16 +1218,28 @@ impl GraphWin {
         self.buttons[7].set_tooltip(t.g_up);
         self.buttons[8].set_label("@2->");
         self.buttons[8].set_tooltip(t.g_down);
+        self.buttons[9].set_label(t.g_delete_graph);
         self.buttons[1].set_tooltip(t.g_fit_title);
         self.buttons[4].set_tooltip(&t.g_max_series.replace("{}", &MAX_SERIES.to_string()));
         self.list_label.set_label(t.g_series_list);
+        let title = self.title(lang);
+        self.win.set_label(&format!("{} — carcará", title));
+    }
+
+    /// The graph's title, or "Gráfico n" if it has none.
+    pub fn title(&self, lang: Lang) -> String {
         let spec = self.spec.borrow();
-        let title = if spec.title.trim().is_empty() {
-            t.g_window.replace("{}", &self.number.to_string())
+        if spec.title.trim().is_empty() {
+            lang.t().g_window.replace("{}", &self.number.to_string())
         } else {
             spec.title.clone()
-        };
-        self.win.set_label(&format!("{} — carcará", title));
+        }
+    }
+
+    /// Redraw after a change to the graph, and tell the main window.
+    fn changed(&mut self) {
+        self.view.redraw();
+        (self.on_change)();
     }
 
     fn selected(&self) -> Option<usize> {
@@ -1292,14 +1310,14 @@ pub fn new_graph(st: &St, ui: &Ui, a: CellRef, b: CellRef) {
         (spec, b.col > a.col && any)
     };
     if direct {
-        open_window(st, ui, spec);
+        open_window(st, ui, spec, true);
         return;
     }
     match series_dialog(st, &PlotSpec::default(), &spec.series[0], SeriesMode::New) {
         Some(se) => {
             let mut sp = PlotSpec { series: vec![se], ..Default::default() };
             labels_from_headers(&st.borrow().sheet, &mut sp);
-            open_window(st, ui, sp);
+            open_window(st, ui, sp, true);
         }
         None => {
             let _ = ui.table.clone().take_focus(); // the modal dialog took the keyboard
@@ -1315,11 +1333,14 @@ fn edit_selected(st: &St, g: &GraphWin) {
     if let Some(se) = series_dialog(st, &spec, cur, SeriesMode::Edit) {
         g.spec.borrow_mut().series[i] = se;
         g.refresh_list(Some(i));
-        g.view.redraw();
+        g.changed();
     }
 }
 
-pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
+/// Make a graph window for `spec` and add it to `Ui::graphs` (and so to the
+/// Graph menu); `show`: open the window now (graphs read from a file that
+/// were closed when it was saved stay closed).
+pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec, show: bool) {
     let lang = st.borrow().lang;
     let number = {
         let mut n = ui.graph_count.borrow_mut();
@@ -1339,10 +1360,12 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
     let save = Button::default();
     let print = Button::default();
     Frame::default();
+    let delete = Button::default();
     bar.fixed(&props, 170);
     bar.fixed(&fit, 110);
     bar.fixed(&save, 150);
     bar.fixed(&print, 110);
+    bar.fixed(&delete, 140);
     bar.end();
     col.fixed(&bar, 36);
     let mut body = Flex::default().row();
@@ -1390,10 +1413,14 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
         win: win.clone(),
         view: view.clone(),
         spec: spec.clone(),
-        buttons: [props, fit, save, print, add, edit, remove, up, down],
+        buttons: [props, fit, save, print, add, edit, remove, up, down, delete],
         list,
         list_label,
         number,
+        on_change: {
+            let (st, ui) = (st.clone(), ui.clone());
+            Rc::new(move || crate::graphs_changed(&st, &ui))
+        },
     };
     g.relabel(lang);
     g.refresh_list(None);
@@ -1408,7 +1435,7 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
                 *g2.spec.borrow_mut() = new;
                 let mut g3 = g2.clone();
                 g3.relabel(lang);
-                g3.view.redraw();
+                g3.changed();
             }
         });
     }
@@ -1426,7 +1453,7 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
                 for (s, m) in g3.spec.borrow_mut().series.iter_mut().zip(models) {
                     s.fit = m;
                 }
-                g3.view.redraw();
+                g3.changed();
             }
         });
     }
@@ -1437,6 +1464,24 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
     {
         let (st, g2) = (st.clone(), g.clone());
         g.buttons[3].set_callback(move |_| print_graph(&st, &g2));
+    }
+    // delete the graph (asks first: it can't be undone)
+    {
+        let (st, ui, g2) = (st.clone(), ui.clone(), g.clone());
+        g.buttons[9].set_callback(move |_| {
+            let Ok(lang) = st.try_borrow().map(|s| s.lang) else { return };
+            let t = lang.t();
+            let q = t.g_delete_q.replace("{}", &g2.title(lang));
+            // FLTK's second button is the Enter default: make that "Cancel"
+            if dialog::choice2_default(&q, t.g_delete_graph, t.cancel, "") != Some(0) {
+                return;
+            }
+            ui.graphs.borrow_mut().retain(|g| g.number != g2.number);
+            let mut w = g2.win.clone();
+            w.hide();
+            app::add_timeout3(0.0, move |_| Window::delete(w.clone()));
+            crate::graphs_changed(&st, &ui);
+        });
     }
     // add a data set
     {
@@ -1460,7 +1505,7 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
                     sp.series.len()
                 };
                 g3.refresh_list(Some(n - 1));
-                g3.view.redraw();
+                g3.changed();
             }
         });
     }
@@ -1493,7 +1538,7 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
                 }
             };
             g3.refresh_list(sel);
-            g3.view.redraw();
+            g3.changed();
         });
     }
     // list: click selects, double click edits
@@ -1508,7 +1553,10 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
         });
     }
     ui.graphs.borrow_mut().push(g);
-    win.show();
+    if show {
+        win.show();
+    }
+    crate::graphs_changed(st, ui);
 }
 
 fn save_image(st: &St, g: &GraphWin) {

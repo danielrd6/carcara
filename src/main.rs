@@ -3,6 +3,7 @@
 
 mod formula;
 mod graph;
+mod graphfile;
 mod i18n;
 mod nlfit;
 mod plot;
@@ -57,6 +58,9 @@ struct App {
     lang: Lang,
     /// One-off message for the status bar, cleared by the next key or click.
     notice: Option<String>,
+    /// The graphs as last saved or opened (see `graph_state`), to tell
+    /// whether they have changed since.
+    saved_graphs: String,
 }
 
 #[derive(Clone)]
@@ -116,6 +120,57 @@ impl App {
 
 // ------------------------------------------------------------------ UI sync
 
+/// The graphs as saved in the file, in order, with whether each window is open.
+fn graph_specs(ui: &Ui) -> Vec<(plot::PlotSpec, bool)> {
+    let mut g: Vec<(usize, plot::PlotSpec, bool)> = ui.graphs.borrow().iter().map(|g| (g.number, g.spec.borrow().clone(), g.win.shown())).collect();
+    g.sort_by_key(|x| x.0);
+    g.into_iter().map(|(_, s, o)| (s, o)).collect()
+}
+
+/// The graphs' content, for "unsaved changes": opening or closing a graph
+/// window doesn't count as a change.
+fn graph_state(ui: &Ui) -> String {
+    let specs: Vec<_> = graph_specs(ui).into_iter().map(|(s, _)| (s, true)).collect();
+    graphfile::to_lines(&specs).join("\n")
+}
+
+/// Changes since the file was saved or opened, in the sheet or the graphs.
+fn modified(s: &App, ui: &Ui) -> bool {
+    s.dirty || graph_state(ui) != s.saved_graphs
+}
+
+fn set_title(s: &App, ui: &Ui) {
+    let title = format!(
+        "{}{} — carcará",
+        if modified(s, ui) { "*" } else { "" },
+        s.file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or(s.lang.t().untitled.into())
+    );
+    ui.win.clone().set_label(&title);
+}
+
+/// A graph was made, changed or deleted: update the title (unsaved changes)
+/// and, once the current event is handled, the Graph menu.
+pub(crate) fn graphs_changed(st: &St, ui: &Ui) {
+    if let Ok(s) = st.try_borrow() {
+        set_title(&s, ui);
+    }
+    let (st, ui) = (st.clone(), ui.clone());
+    app::add_timeout3(0.0, move |_| build_menu(&st, &ui));
+}
+
+/// Close and forget every graph (File → New / Open).
+fn remove_graphs(ui: &Ui) {
+    // take them out first: hiding a window can deliver events at once
+    // (Windows, macOS), and those may need the list
+    let gone: Vec<graph::GraphWin> = ui.graphs.borrow_mut().drain(..).collect();
+    for g in gone {
+        let mut w = g.win.clone();
+        w.hide();
+        app::add_timeout3(0.0, move |_| Window::delete(w.clone()));
+    }
+    *ui.graph_count.borrow_mut() = 0;
+}
+
 fn refresh(s: &App, ui: &mut Ui) {
     ui.name.set_label(&s.cur.name());
     if !s.editing {
@@ -128,18 +183,14 @@ fn refresh(s: &App, ui: &mut Ui) {
     }
     ui.status.set_label(&status_text(s));
     // live update: every open graph is redrawn from the current sheet
-    let mut graphs = ui.graphs.borrow_mut();
-    graphs.retain(|g| g.win.shown());
-    for g in graphs.iter_mut() {
-        g.view.redraw();
+    let views: Vec<Frame> = match ui.graphs.try_borrow() {
+        Ok(gs) => gs.iter().filter(|g| g.win.shown()).map(|g| g.view.clone()).collect(),
+        Err(_) => Vec::new(),
+    };
+    for mut v in views {
+        v.redraw();
     }
-    drop(graphs);
-    let title = format!(
-        "{}{} — carcará",
-        if s.dirty { "*" } else { "" },
-        s.file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or(s.lang.t().untitled.into())
-    );
-    ui.win.set_label(&title);
+    set_title(s, ui);
     ui.table.redraw();
 }
 
@@ -373,8 +424,8 @@ fn fill(s: &mut App, down: bool) {
     s.apply(ch);
 }
 
-fn confirm_discard(s: &App) -> bool {
-    if !s.dirty {
+fn confirm_discard(s: &App, ui: &Ui) -> bool {
+    if !modified(s, ui) {
         return true;
     }
     let t = s.lang.t();
@@ -412,7 +463,7 @@ fn apply_dialog_labels(l: Lang) {
     dialog::set_cancel_label(t.cancel);
 }
 
-fn save(s: &mut App, save_as: bool) {
+fn save(s: &mut App, ui: &Ui, save_as: bool) {
     let path = match (&s.file, save_as) {
         (Some(p), false) => p.clone(),
         _ => {
@@ -430,25 +481,29 @@ fn save(s: &mut App, save_as: bool) {
             p
         }
     };
-    match std::fs::write(&path, s.sheet.to_csv()) {
+    let text = s.sheet.to_csv_with(&graphfile::to_lines(&graph_specs(ui)));
+    match std::fs::write(&path, text) {
         Ok(()) => {
             s.file = Some(path);
             s.dirty = false;
+            s.saved_graphs = graph_state(ui);
         }
         Err(e) => info(s, &format!("{}\n{}", s.lang.t().cant_save, e)),
     }
 }
 
-fn open(s: &mut App) {
-    if !confirm_discard(s) {
-        return;
+/// File → Open. Returns the graphs read from the file, which the caller
+/// opens once the app state is no longer borrowed.
+fn open(s: &mut App, ui: &Ui) -> Option<Vec<(plot::PlotSpec, bool)>> {
+    if !confirm_discard(s, ui) {
+        return None;
     }
     let mut d = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseFile);
     d.set_filter(&format!("{}\t*.{{csv,txt,tsv,dat}}", s.lang.t().text_files));
     d.show();
     let p = d.filename();
     if p.as_os_str().is_empty() {
-        return;
+        return None;
     }
     match std::fs::read(&p) {
         Ok(bytes) => {
@@ -457,23 +512,28 @@ fn open(s: &mut App) {
                 Ok(t) => t,
                 Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
             };
-            load(s, &text);
+            let graphs = load(s, &text);
             s.file = Some(p);
             s.dirty = false;
             s.undo.clear();
             s.redo.clear();
             s.cur = CellRef::new(0, 0);
             s.anchor = s.cur;
+            Some(graphs)
         }
-        Err(e) => info(s, &format!("{}\n{}", s.lang.t().cant_open, e)),
+        Err(e) => {
+            info(s, &format!("{}\n{}", s.lang.t().cant_open, e));
+            None
+        }
     }
 }
 
-fn load(s: &mut App, text: &str) {
-    let n = s.sheet.load_text(text.trim_start_matches('\u{feff}'));
+fn load(s: &mut App, text: &str) -> Vec<(plot::PlotSpec, bool)> {
+    let (n, lines) = s.sheet.load_text_with_graphs(text.trim_start_matches('\u{feff}'));
     if n > 0 {
         s.notice = Some(s.lang.t().converted_commas.replace("{}", &n.to_string()));
     }
+    graphfile::from_lines(&lines)
 }
 
 // ------------------------------------------------------------------ menu
@@ -503,20 +563,59 @@ fn build_menu(st: &St, ui: &Ui) {
     let f = |item: &str| format!("{}/{}", t.m_file, item);
     let e = |item: &str| format!("{}/{}", t.m_edit, item);
 
-    add(&mut menu, f(t.m_new), cmd | 'n', n, |s, _| {
-        if confirm_discard(s) {
-            s.sheet.clear();
-            s.file = None;
-            s.dirty = false;
-            s.undo.clear();
-            s.redo.clear();
-        }
-    });
-    add(&mut menu, f(t.m_open), cmd | 'o', n, |s, _| open(s));
-    add(&mut menu, f(t.m_save), cmd | 's', n, |s, _| save(s, false));
-    add(&mut menu, f(t.m_save_as), cmd | Shortcut::Shift | 's', div, |s, _| save(s, true));
+    {
+        let st = st.clone();
+        let mut ui = ui.clone();
+        menu.add(&f(t.m_new), cmd | 'n', n, move |_| {
+            {
+                let Ok(mut s) = st.try_borrow_mut() else { return };
+                end_edit(&mut s, &mut ui, true);
+                s.notice = None;
+                if !confirm_discard(&s, &ui) {
+                    return;
+                }
+                s.sheet.clear();
+                s.file = None;
+                s.dirty = false;
+                s.undo.clear();
+                s.redo.clear();
+                remove_graphs(&ui);
+                s.saved_graphs = graph_state(&ui);
+                refresh(&s, &mut ui);
+            }
+            graphs_changed(&st, &ui);
+        });
+    }
+    {
+        let st = st.clone();
+        let mut ui = ui.clone();
+        menu.add(&f(t.m_open), cmd | 'o', n, move |_| {
+            let graphs = {
+                let Ok(mut s) = st.try_borrow_mut() else { return };
+                end_edit(&mut s, &mut ui, true);
+                s.notice = None;
+                open(&mut s, &ui)
+            };
+            if let Some(graphs) = graphs {
+                remove_graphs(&ui);
+                for (spec, show) in graphs {
+                    graph::open_window(&st, &ui, spec, show);
+                }
+                if let Ok(mut s) = st.try_borrow_mut() {
+                    s.saved_graphs = graph_state(&ui);
+                }
+                graphs_changed(&st, &ui);
+                let _ = ui.table.take_focus();
+            }
+            if let Ok(s) = st.try_borrow() {
+                refresh(&s, &mut ui);
+            }
+        });
+    }
+    add(&mut menu, f(t.m_save), cmd | 's', n, |s, ui| save(s, ui, false));
+    add(&mut menu, f(t.m_save_as), cmd | Shortcut::Shift | 's', div, |s, ui| save(s, ui, true));
     add(&mut menu, f(t.m_quit), cmd | 'q', n, |s, ui| {
-        if confirm_discard(s) {
+        if confirm_discard(s, ui) {
             ui.win.hide();
             app::quit(); // also closes any graph windows
         }
@@ -536,7 +635,8 @@ fn build_menu(st: &St, ui: &Ui) {
     {
         let st = st.clone();
         let mut ui = ui.clone();
-        menu.add(&format!("{}/{}", t.m_graph, t.m_new_graph), cmd | 'g', n, move |_| {
+        let has_graphs = !ui.graphs.borrow().is_empty();
+        menu.add(&format!("{}/{}", t.m_graph, t.m_new_graph), cmd | 'g', if has_graphs { div } else { n }, move |_| {
             let (a, b) = {
                 let Ok(mut s) = st.try_borrow_mut() else { return };
                 end_edit(&mut s, &mut ui, true);
@@ -544,6 +644,23 @@ fn build_menu(st: &St, ui: &Ui) {
             };
             graph::new_graph(&st, &ui, a, b);
         });
+    }
+    // one entry per graph of the file, open or closed: shows its window
+    {
+        let mut entries: Vec<(usize, String)> = ui.graphs.borrow().iter().map(|g| (g.number, g.title(lang))).collect();
+        entries.sort_by_key(|e| e.0);
+        for (number, title) in entries {
+            // in menu paths '/' starts a submenu, '\\' escapes and '&' marks a shortcut letter
+            let label = format!("{}: {}", number, title).replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&");
+            let ui = ui.clone();
+            menu.add(&format!("{}/{}", t.m_graph, label), Shortcut::None, n, move |_| {
+                // the borrow must end before show(), which can deliver events
+                let w = ui.graphs.borrow().iter().find(|g| g.number == number).map(|g| g.win.clone());
+                if let Some(mut w) = w {
+                    w.show(); // also brings it to the front if it is open
+                }
+            });
+        }
     }
     {
         let st = st.clone();
@@ -613,7 +730,8 @@ fn set_lang(st: &St, ui: &Ui, l: Lang) {
     app::add_timeout3(0.0, move |_| {
         build_menu(&st, &ui);
         if let Ok(s) = st.try_borrow() {
-            for g in ui.graphs.borrow_mut().iter_mut() {
+            let gs: Vec<graph::GraphWin> = ui.graphs.borrow().clone();
+            for mut g in gs {
                 g.relabel(s.lang);
             }
             refresh(&s, &mut ui);
@@ -777,14 +895,18 @@ fn main() {
         clip: None,
         lang: i18n::load_lang(),
         notice: None,
+        saved_graphs: String::new(),
     }));
     let ui = Ui { graphs: Rc::new(RefCell::new(Vec::new())), graph_count: Rc::new(RefCell::new(0)), win: win.clone(), menu: menu.clone(), table: table.clone(), editor: editor.clone(), fbar: fbar.clone(), name, status };
 
     // Optional: open a file given on the command line (e.g. via "Open with").
+    // a file given on the command line (or opened by double click); its
+    // graphs are opened once the main window is up
+    let mut start_graphs = Vec::new();
     if let Some(p) = std::env::args().nth(1) {
         if let Ok(t) = std::fs::read_to_string(&p) {
             let mut s = st.borrow_mut();
-            load(&mut s, &t);
+            start_graphs = load(&mut s, &t);
             s.file = Some(PathBuf::from(p));
         }
     }
@@ -993,11 +1115,11 @@ fn main() {
 
     // ---- closing the window
     {
-        let st = st.clone();
+        let (st, ui) = (st.clone(), ui.clone());
         win.set_callback(move |w| {
             if app::event() == Event::Close || app::event_key() != Key::Escape {
                 if let Ok(s) = st.try_borrow() {
-                    if confirm_discard(&s) {
+                    if confirm_discard(&s, &ui) {
                         w.hide();
                         app::quit();
                     }
@@ -1006,6 +1128,13 @@ fn main() {
         });
     }
 
+    if !start_graphs.is_empty() {
+        for (spec, show) in start_graphs {
+            graph::open_window(&st, &ui, spec, show);
+        }
+        st.borrow_mut().saved_graphs = graph_state(&ui);
+        graphs_changed(&st, &ui);
+    }
     {
         let s = st.borrow();
         let mut ui = ui.clone();

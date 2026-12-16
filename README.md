@@ -214,7 +214,14 @@ its name and a sample of its line. If a fit can't be made, the box says why.
 Graph windows update live as the sheet changes. Each one also has:
 * **Save image...** for PNG or SVG (at the window's size);
 * **Print...** using the system print dialog, scaled to fit the page. Choose
-  "Microsoft Print to PDF" on Windows to get a PDF.
+  "Microsoft Print to PDF" on Windows to get a PDF;
+* **Excluir gráfico** (delete graph), after asking, since it can't be undone.
+
+Closing a graph window doesn't delete the graph: every graph of the file is
+listed at the bottom of the *Gráfico* menu ("1: title", or "1: Gráfico 1"
+without a title), and choosing it opens the window again. Graphs are saved
+with the file (see *Files*), and the ones that were open when the file was
+saved open with it.
 
 Markers differ in both colour (colour-blind-safe palette) and shape, so graphs
 stay readable when printed in black and white.
@@ -266,6 +273,48 @@ decimal comma (`0,61`) are converted to a point on opening, since a comma there
 can only be a decimal separator. The status bar reports how many were converted.
 Pasted data is never converted.
 
+**Graphs are saved in the same CSV file**, as plain-text instructions below
+the data, after an empty row. Each instruction is one row with a single cell
+in column A, starting with `#carcara`:
+
+```text
+#carcara graph
+#carcara open=yes
+#carcara title=Descarga RC
+#carcara x_label=t (s)
+#carcara y_label=V (V)
+#carcara x_log=no
+#carcara y_log=yes
+#carcara series=V (V)
+#carcara x=A
+#carcara y=B
+#carcara sigma_y=C
+#carcara rows=2-9
+#carcara style=points
+#carcara color=1
+#carcara fit=function
+#carcara function=A*exp(-x/tau)
+#carcara initial A=10
+#carcara initial tau=2
+#carcara end
+```
+
+Columns are letters and rows are numbered as on screen. Other keys:
+`x_min`, `x_max`, `y_min`, `y_max` (fixed axis limits), `sigma_x`, and for
+σ a number (constant) or a column; `style` is `points`, `lines` or
+`lines+points`; `fit` is `line` or `function`. Keys are in English in every
+language. When reading, rows like these are not put in the sheet, unknown
+keys and invalid values are skipped (so a hand-edited file still opens), and
+data sets without valid x and y columns are dropped.
+
+Excel and LibreOffice show these rows as text at the bottom of the sheet and
+keep them when the file is saved again as CSV, so the graphs survive a trip
+through them (as long as the rows aren't deleted or edited there).
+
+Making, changing or deleting a graph counts as an unsaved change (the `*` in
+the title, and the question before closing); opening or closing a graph
+window doesn't.
+
 ## Code layout
 
 * `src/formula.rs`: tokenizer, parser (also for fit functions), evaluator,
@@ -278,6 +327,9 @@ Pasted data is never converted.
   `fit_curve`, `value_pm`).
 * `src/graph.rs`: graph window (with the list of data sets), the data set,
   axes-and-titles and fit dialogs, drawing, printing, PNG/SVG export.
+* `src/graphfile.rs`: writing graphs as `#carcara` instructions and reading
+  them back, with no GUI code (the CSV side is in `sheet.rs`:
+  `to_csv_with`, `load_text_with_graphs`).
 * `src/nlfit.rs`: fit of a function typed by the user (Levenberg–Marquardt,
   NR §15.5, numerical derivatives), with no GUI code. The function is parsed
   by `formula.rs` in its fit mode (`parse_fit`: names are variables, not

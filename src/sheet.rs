@@ -215,14 +215,46 @@ impl Sheet {
         s
     }
 
+    /// As `to_csv`, with graph instructions below the data: an empty row,
+    /// then one row per line, each a single cell in column A.
+    pub fn to_csv_with(&self, graph_lines: &[String]) -> String {
+        let mut s = self.to_csv();
+        if !graph_lines.is_empty() {
+            if !s.is_empty() {
+                s.push_str("\r\n");
+            }
+            for l in graph_lines {
+                s.push_str(&csv_quote(l));
+                s.push_str("\r\n");
+            }
+        }
+        s
+    }
+
     /// Load CSV/TSV text, replacing the sheet.
     ///
     /// Semicolon-separated files are what Brazilian/European Excel writes; in
     /// them a comma can only be a decimal separator, so "0,61" becomes 0.61.
     /// Returns how many such numbers were converted.
+    #[allow(dead_code)] // the app uses load_text_with_graphs; tests use this
     pub fn load_text(&mut self, text: &str) -> usize {
+        self.load_text_with_graphs(text).0
+    }
+
+    /// As `load_text`, but rows holding a graph instruction (`#carcara ...`
+    /// alone in column A, see `graphfile`) are taken out and returned
+    /// instead of becoming cells. Their rows are left empty, so the rows
+    /// below keep their numbers.
+    pub fn load_text_with_graphs(&mut self, text: &str) -> (usize, Vec<String>) {
         self.clear();
         let mut rows = parse_delimited(text);
+        let mut graph_lines = Vec::new();
+        for row in rows.iter_mut() {
+            if crate::graphfile::is_graph_row(row) {
+                graph_lines.push(row[0].trim().to_string());
+                row.clear();
+            }
+        }
         let mut converted = 0;
         if guess_delimiter(text) == ';' {
             for f in rows.iter_mut().flatten() {
@@ -239,7 +271,7 @@ impl Sheet {
             }
         }
         self.set_many(items);
-        converted
+        (converted, graph_lines)
     }
 
     /// Paste delimited text with its top-left corner at `at`.
