@@ -116,7 +116,8 @@ Start with `=`. Arguments may be separated with `;` or `,`.
 * Functions: SUM, AVERAGE, MIN, MAX, COUNT, STDEV, STDEVP, VAR, VARP, SQRT,
   ABS, EXP, LN, LOG10, LOG(x; base), SIN, COS, TAN, ASIN, ACOS, ATAN,
   ATAN2(x; y), PI(), RADIANS, DEGREES, POWER, ROUND(x; digits), INT, MOD,
-  SIGN, IF, AND, OR, NOT, LINFIT. Trigonometric functions use radians.
+  SIGN, IF, AND, OR, NOT, LINFIT, RANDNORM. Trigonometric functions use
+  radians.
 * Errors: `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A`,
   `#PARSE!` (formula couldn't be read), `#CIRC!` (formula depends on itself).
 

@@ -79,6 +79,30 @@ Examples, with A1:A5 holding the header `t (s)` and the numbers 2, 4, 4, 6:
 | `=STDEVP(A1:A5)` | 1.414213562 |
 | `=STDEV(A2:A5)/SQRT(COUNT(A2:A5))` | 0.8164965809 (standard error of the mean) |
 
+## Random numbers
+
+| Function | What it gives |
+|---|---|
+| `RANDNORM(mean; σ)` | A random number from a normal (Gaussian) distribution with that mean and standard deviation. σ = 0 gives the mean itself; a negative σ gives `#NUM!`. |
+
+Every `RANDNORM` cell draws a **new value whenever the sheet is recalculated**,
+that is, after any edit anywhere in the sheet, and graphs of those cells move
+with it. (Excel's random functions behave the same way.) There is no way yet to
+freeze a set of drawn values as plain numbers.
+
+| Formula | Result |
+|---|---|
+| `=RANDNORM(10; 0)` | 10 |
+| `=RANDNORM(0; -1)` | #NUM! |
+| `=RANDNORM(9.81; 0.05)` | (a different value each time, around 9.81) |
+| `=2 + 3*A2 + RANDNORM(0; 0.5)` | (a point near the line y = 2 + 3x, with noise of σ = 0.5) |
+
+The last example is a quick way to make **simulated data**: fill it down a
+column next to a column of x values, then try `LINFIT` or a graph on it and
+compare the fitted a and b with the true 2 and 3. With 20 points, each of a
+and b lands within one σ of its true value about two times in three, but both
+at once only a little more than half the time.
+
 ## Arithmetic
 
 | Function | What it gives | Example | Result |
@@ -193,7 +217,7 @@ Use `$` when the formula will be copied, so the ranges stay put:
 | `#VALUE!` | Wrong kind of value, e.g. text where a number is needed, or the wrong number of arguments. |
 | `#REF!` | Reference to a cell that doesn't exist, e.g. after filling a formula above row 1. |
 | `#NAME?` | Unknown function name (or `LINFIT` quantity). |
-| `#NUM!` | Invalid numeric result: square root or logarithm of a negative number, overflow, or σ ≤ 0 in `LINFIT`. |
+| `#NUM!` | Invalid numeric result: square root or logarithm of a negative number, overflow, σ ≤ 0 in `LINFIT`, or σ < 0 in `RANDNORM`. |
 | `#N/A` | Not available, e.g. `LINFIT`'s `"q"` without σy. |
 | `#PARSE!` | The formula can't be read; the status bar says why. |
 | `#CIRC!` | Circular reference: the formula depends on itself. |

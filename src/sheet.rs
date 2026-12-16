@@ -684,7 +684,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 45, "number of examples checked in docs/functions.md");
+        assert_eq!(checked, 47, "number of examples checked in docs/functions.md");
     }
 
     /// Copy → paste must give back exactly what was copied, whatever the

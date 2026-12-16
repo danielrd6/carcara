@@ -903,7 +903,7 @@ fn call(name: &str, args: &[Expr], src: &dyn CellSource) -> Result<Value, ErrKin
             let mean = x(0)?;
             let sd = x(1)?;
             if !(sd >= 0.0) {
-                return Err(ErrKind::Num); // Not greater than zero also catches NaN
+                return Err(ErrKind::Num); // σ < 0; written as !(σ >= 0) so NaN is caught too
             }
             let normal = Normal::new(mean, sd).map_err(|_| ErrKind::Num)?;
             num(normal.sample(&mut rand::rng()))
