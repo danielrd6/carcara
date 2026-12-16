@@ -677,4 +677,51 @@ mod tests {
         assert_eq!(formula::format_number_sig(123456789.0, 4), "1.235E8");
         assert_eq!(formula::format_number_sig(98765.0, 5), "98765");
     }
+    // RANDNORM(mean; σ)
+    // 
+    #[test]
+    fn randnorm() {
+        let mut sh = Sheet::new();
+
+        // σ = 0 should always return the mean
+        sh.set(r("A1"), "=RANDNORM(10; 0)");
+        assert_eq!(num(&sh, "A1"), 10.0);
+
+        // Checking errors
+        for (f, e) in [
+            ("=RANDNORM(0; -1)", ErrKind::Num),
+            ("=RANDNORM(5)", ErrKind::Value),
+            ("=RANDNORM(1; 2; 3)", ErrKind::Value),
+            ("=RANDNORM(\"x\"; 1)", ErrKind::Value),
+        ] {
+            sh.set(r("A2"), f);
+            assert_eq!(sh.get(r("A2")), Value::Error(e), "{}", f);
+        }
+
+        // many draws through the formula engine, as a student would use it
+        const N: usize = 10_000;
+        let (mu, sigma) = (5.0, 2.0);
+        sh.set_many((0..N).map(|i| (CellRef::new(i, 1), "=RANDNORM(5; 2)".to_string())));
+        let xs: Vec<f64> = (0..N)
+            .map(|i| match sh.get(CellRef::new(i, 1)) {
+                Value::Number(v) => v,
+                v => panic!("row {}: {:?}", i + 1, v),
+            })
+            .collect();
+        let n = N as f64;
+        let mean = xs.iter().sum::<f64>() / n;
+        let sd = (xs.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+        let within = xs.iter().filter(|v| (*v - mu).abs() < sigma).count() as f64 / n;
+        // standard errors: of the mean σ/√N, of the sd ≈ σ/√(2N),
+        // of a proportion p √(p(1−p)/N) with p = 0.6827 for ±1σ
+        let p = 0.682_689_492;
+        assert!((mean - mu).abs() < 5.0 * sigma / n.sqrt(), "mean {}", mean);
+        assert!((sd - sigma).abs() < 5.0 * sigma / (2.0 * n).sqrt(), "sd {}", sd);
+        assert!((within - p).abs() < 5.0 * (p * (1.0 - p) / n).sqrt(), "within ±1σ: {}", within);
+
+        // a recalculation draws new values
+        let before = num(&sh, "B1");
+        sh.recalc();
+        assert_ne!(before, num(&sh, "B1"));
+    }
 }

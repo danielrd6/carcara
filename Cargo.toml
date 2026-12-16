@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 fltk = "1"
 png = "0.18.1"
+rand = "0.10.5"
+rand_distr = "0.6.0"
 
 [features]
 # Download prebuilt FLTK libraries instead of compiling FLTK with CMake.

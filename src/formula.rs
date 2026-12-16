@@ -12,6 +12,7 @@
 //! Note: `^` binds tighter than unary minus, so `-2^2 = -4` (math convention).
 
 use std::fmt;
+use rand_distr::{Distribution, Normal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CellRef {
@@ -791,6 +792,7 @@ pub const FUNCTIONS: &[&str] = &[
     "SUM", "AVERAGE", "MIN", "MAX", "COUNT", "STDEV", "STDEVP", "VAR", "VARP", "SQRT", "ABS",
     "EXP", "LN", "LOG10", "LOG", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "PI",
     "RADIANS", "DEGREES", "POWER", "ROUND", "INT", "MOD", "SIGN", "IF", "AND", "OR", "NOT", "LINFIT",
+    "RANDNORM",
 ];
 
 fn call(name: &str, args: &[Expr], src: &dyn CellSource) -> Result<Value, ErrKind> {
@@ -895,6 +897,16 @@ fn call(name: &str, args: &[Expr], src: &dyn CellSource) -> Result<Value, ErrKin
                 return Err(ErrKind::Num);
             }
             num(v.log(b))
+        }
+        "RANDNORM" => {
+            arity(2, 2)?;
+            let mean = x(0)?;
+            let sd = x(1)?;
+            if !(sd >= 0.0) {
+                return Err(ErrKind::Num); // Not greater than zero also catches NaN
+            }
+            let normal = Normal::new(mean, sd).map_err(|_| ErrKind::Num)?;
+            num(normal.sample(&mut rand::rng()))
         }
         "SIN" => f1(f64::sin),
         "COS" => f1(f64::cos),
