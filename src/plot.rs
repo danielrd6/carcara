@@ -1,10 +1,12 @@
 //! Plot model: what to plot (a `PlotSpec`), extracting points from the sheet,
-//! axis/tick computation and the straight-line fits drawn on graphs. No GUI
-//! code, so it is unit-tested.
+//! axis/tick computation and the fits drawn on graphs. No GUI code, so it is
+//! unit-tested.
 
 use crate::formula::{CellRef, Value};
-use crate::regress::{self, Fit};
+use crate::nlfit::{self, Model, ModelError, NlError};
+use crate::regress;
 use crate::sheet::Sheet;
+use std::{cell::RefCell, rc::Rc};
 
 pub const MAX_SERIES: usize = 5;
 
@@ -36,6 +38,16 @@ impl Style {
     }
 }
 
+/// What to fit to a data set.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FitModel {
+    /// Straight line y = a + b·x (NR §15.2, as LINFIT).
+    Linear,
+    /// A function of x written by the user, e.g. "A*exp(-x/tau) + c", with
+    /// initial values for its parameters, by name. Names not listed start at 1.
+    Function { expr: String, init: Vec<(String, f64)> },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Series {
     pub name: String,
@@ -44,8 +56,8 @@ pub struct Series {
     pub ex: ErrSpec,
     pub ey: ErrSpec,
     pub style: Style,
-    /// Draw the straight-line fit y = a + b·x of this data set.
-    pub fit: bool,
+    /// Fit drawn over this data set, set in the "Ajuste" dialog.
+    pub fit: Option<FitModel>,
     /// First and last sheet row (0-based, inclusive) to read.
     pub row_from: usize,
     pub row_to: usize,
@@ -174,65 +186,192 @@ pub fn header(sheet: &Sheet, col: usize, data_first_row: usize) -> Option<String
 
 // ------------------------------------------------------------ fits
 
-/// Why a data set's line couldn't be fitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a data set couldn't be fitted.
+#[derive(Debug, Clone, PartialEq)]
 pub enum FitProblem {
-    /// Fewer than 2 points with σy, or 3 without.
-    TooFew,
-    /// All x equal (vertical line).
+    /// Fewer points than needed: (minimum with σy, minimum without).
+    TooFew(usize, usize),
+    /// All x equal (straight line only: it would be vertical).
     SameX,
     /// σy given but missing or ≤ 0 for some point.
     BadSigma,
+    /// The function can't be read, or has no/too many parameters.
+    Model(ModelError),
+    /// The function can't be calculated at this x with the initial values.
+    Eval(f64),
+    /// The parameters can't be determined separately.
+    Singular,
+    /// The iterations didn't settle on a minimum.
+    NoConvergence,
 }
 
-/// Straight-line fit of a data set's plotted points, the same NR §15.2 fit
-/// as LINFIT: weighted by σy when the data set has one (constant or column),
-/// otherwise unweighted with σa, σb from the scatter. σx is not used.
-pub fn fit_series(points: &[Point], ey: ErrSpec) -> Result<Fit, FitProblem> {
-    let weighted = ey != ErrSpec::None;
-    if points.len() < if weighted { 2 } else { 3 } {
-        return Err(FitProblem::TooFew);
-    }
-    let sig = if weighted {
-        if points.iter().any(|p| !(p.ey > 0.0 && p.ey.is_finite())) {
-            return Err(FitProblem::BadSigma);
+#[derive(Debug, Clone, PartialEq)]
+enum Curve {
+    Line { a: f64, b: f64 },
+    Function(Rc<Model>),
+}
+
+/// A fit of either kind: parameter names, values and uncertainties, and
+/// the goodness of fit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitResult {
+    pub names: Vec<String>,
+    pub values: Vec<f64>,
+    pub sigmas: Vec<f64>,
+    pub chi2: f64,
+    pub dof: usize,
+    /// Only with σy.
+    pub q: Option<f64>,
+    pub weighted: bool,
+    curve: Curve,
+}
+
+impl FitResult {
+    /// The fitted function at x, or None where it can't be calculated.
+    pub fn eval(&self, x: f64) -> Option<f64> {
+        match &self.curve {
+            Curve::Line { a, b } => Some(a + b * x),
+            Curve::Function(m) => m.eval(x, &self.values),
         }
-        Some(points.iter().map(|p| p.ey).collect())
-    } else {
-        None
+    }
+    pub fn is_line(&self) -> bool {
+        matches!(self.curve, Curve::Line { .. })
+    }
+}
+
+impl FitModel {
+    /// "y = a + b·x" or "y = <the function>", for the graph's box.
+    pub fn equation(&self) -> String {
+        match self {
+            FitModel::Linear => "y = a + b·x".to_string(),
+            FitModel::Function { expr, .. } => format!("y = {}", expr.trim()),
+        }
+    }
+}
+
+/// Initial values for `params`, taken by name from `init` (1 if not given).
+pub fn initial_values(params: &[String], init: &[(String, f64)]) -> Vec<f64> {
+    params.iter().map(|p| init.iter().find(|(n, _)| n == p).map_or(1.0, |(_, v)| *v)).collect()
+}
+
+/// Fit a data set's plotted points: weighted by σy when the data set has
+/// one (constant or column), otherwise unweighted with the uncertainties
+/// from the scatter. σx is not used. Function fits are remembered, so
+/// redrawing a graph doesn't repeat the iterations.
+pub fn fit_series(points: &[Point], ey: ErrSpec, model: &FitModel) -> Result<FitResult, FitProblem> {
+    let weighted = ey != ErrSpec::None;
+    let m = match model {
+        FitModel::Linear => 2,
+        FitModel::Function { expr, .. } => Model::parse(expr).map_err(FitProblem::Model)?.params.len(),
     };
+    if points.len() < if weighted { m } else { m + 1 } {
+        return Err(FitProblem::TooFew(m, m + 1));
+    }
+    if weighted && points.iter().any(|p| !(p.ey > 0.0 && p.ey.is_finite())) {
+        return Err(FitProblem::BadSigma);
+    }
+    match model {
+        FitModel::Linear => fit_line(points, weighted),
+        FitModel::Function { expr, init } => cached_fit(points, weighted, expr, init),
+    }
+}
+
+fn fit_line(points: &[Point], weighted: bool) -> Result<FitResult, FitProblem> {
     let d = regress::Data {
         x: points.iter().map(|p| p.x).collect(),
         y: points.iter().map(|p| p.y).collect(),
-        sig,
+        sig: weighted.then(|| points.iter().map(|p| p.ey).collect()),
         ..Default::default()
     };
-    regress::fit(&d).map_err(|_| FitProblem::SameX)
+    let f = regress::fit(&d).map_err(|_| FitProblem::SameX)?;
+    Ok(FitResult {
+        names: vec!["a".into(), "b".into()],
+        values: vec![f.a, f.b],
+        sigmas: vec![f.sa, f.sb],
+        chi2: f.chi2,
+        dof: f.dof,
+        q: f.q,
+        weighted,
+        curve: Curve::Line { a: f.a, b: f.b },
+    })
 }
 
-/// The fitted line over [x_lo, x_hi] as polylines in data coordinates. On
-/// linear axes this is just the two end points. On log axes the straight
-/// line is a curve, so it is sampled (log-spaced along a log x axis) and
-/// broken wherever y ≤ 0 on a log y axis.
-pub fn fit_curve(f: &Fit, x_lo: f64, x_hi: f64, x_log: bool, y_log: bool) -> Vec<Vec<(f64, f64)>> {
-    let line = |x: f64| (x, f.a + f.b * x);
-    if !x_log && !y_log {
-        return vec![vec![line(x_lo), line(x_hi)]];
+type CacheKey = (String, Vec<(String, u64)>, Vec<[u64; 3]>, bool);
+type CacheEntry = (CacheKey, Result<FitResult, FitProblem>);
+
+thread_local! {
+    static FIT_CACHE: RefCell<Vec<CacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cached_fit(points: &[Point], weighted: bool, expr: &str, init: &[(String, f64)]) -> Result<FitResult, FitProblem> {
+    let key: CacheKey = (
+        expr.to_string(),
+        init.iter().map(|(n, v)| (n.clone(), v.to_bits())).collect(),
+        points.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), if weighted { p.ey.to_bits() } else { 0 }]).collect(),
+        weighted,
+    );
+    if let Some(r) = FIT_CACHE.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, r)| r.clone())) {
+        return r;
     }
-    const N: usize = 200;
+    let r = fit_function(points, weighted, expr, init);
+    FIT_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 32 {
+            drop(c.remove(0));
+        }
+        c.push((key, r.clone()));
+    });
+    r
+}
+
+fn fit_function(points: &[Point], weighted: bool, expr: &str, init: &[(String, f64)]) -> Result<FitResult, FitProblem> {
+    let model = Model::parse(expr).map_err(FitProblem::Model)?;
+    let x: Vec<f64> = points.iter().map(|p| p.x).collect();
+    let y: Vec<f64> = points.iter().map(|p| p.y).collect();
+    let sig: Option<Vec<f64>> = weighted.then(|| points.iter().map(|p| p.ey).collect());
+    let p0 = initial_values(&model.params, init);
+    let f = nlfit::fit(&model, &x, &y, sig.as_deref(), &p0).map_err(|e| match e {
+        NlError::TooFew => FitProblem::TooFew(model.params.len(), model.params.len() + 1),
+        NlError::BadSigma => FitProblem::BadSigma,
+        NlError::Eval(x) => FitProblem::Eval(x),
+        NlError::Singular => FitProblem::Singular,
+        NlError::NoConvergence => FitProblem::NoConvergence,
+    })?;
+    Ok(FitResult {
+        names: model.params.clone(),
+        values: f.p,
+        sigmas: f.sp,
+        chi2: f.chi2,
+        dof: f.dof,
+        q: f.q,
+        weighted,
+        curve: Curve::Function(Rc::new(model)),
+    })
+}
+
+/// The fitted curve over [x_lo, x_hi] as polylines in data coordinates. A
+/// straight line on linear axes is just its two end points; anything else
+/// is sampled (log-spaced along a log x axis) and broken wherever the
+/// function can't be calculated or y ≤ 0 on a log y axis.
+pub fn fit_curve(f: &FitResult, x_lo: f64, x_hi: f64, x_log: bool, y_log: bool) -> Vec<Vec<(f64, f64)>> {
+    if f.is_line() && !x_log && !y_log {
+        let p = |x: f64| (x, f.eval(x).unwrap());
+        return vec![vec![p(x_lo), p(x_hi)]];
+    }
+    let n = if f.is_line() { 200 } else { 400 };
     let mut out = Vec::new();
     let mut cur: Vec<(f64, f64)> = Vec::new();
-    for i in 0..=N {
-        let t = i as f64 / N as f64;
+    for i in 0..=n {
+        let t = i as f64 / n as f64;
         let x = if x_log && x_lo > 0.0 { x_lo * (x_hi / x_lo).powf(t) } else { x_lo + (x_hi - x_lo) * t };
-        let p = line(x);
-        if y_log && p.1 <= 0.0 {
-            if cur.len() > 1 {
-                out.push(std::mem::take(&mut cur));
+        match f.eval(x) {
+            Some(y) if !(y_log && y <= 0.0) => cur.push((x, y)),
+            _ => {
+                if cur.len() > 1 {
+                    out.push(std::mem::take(&mut cur));
+                }
+                cur.clear();
             }
-            cur.clear();
-        } else {
-            cur.push(p);
         }
     }
     if cur.len() > 1 {
@@ -500,7 +639,7 @@ mod tests {
     }
 
     fn ser(x_col: usize, y_col: usize, ex: ErrSpec, ey: ErrSpec, style: Style, row_from: usize, row_to: usize) -> Series {
-        Series { name: String::new(), x_col, y_col, ex, ey, style, fit: false, row_from, row_to, mark: 0 }
+        Series { name: String::new(), x_col, y_col, ex, ey, style, fit: None, row_from, row_to, mark: 0 }
     }
 
     fn spec(s: Series) -> PlotSpec {
@@ -615,26 +754,52 @@ mod tests {
         let p = pts(&[(0.0, 1.0), (1.0, 3.1), (2.0, 4.9), (3.0, 7.0)], 0.1);
         // weighted with a constant σ gives the same a, b as unweighted, but
         // σa, σb come from σ instead of the scatter
-        let w = fit_series(&p, ErrSpec::Const(0.1)).unwrap();
-        let u = fit_series(&p, ErrSpec::None).unwrap();
+        let lin = FitModel::Linear;
+        let w = fit_series(&p, ErrSpec::Const(0.1), &lin).unwrap();
+        let u = fit_series(&p, ErrSpec::None, &lin).unwrap();
         assert!(w.weighted && !u.weighted);
-        assert!((w.a - u.a).abs() < 1e-12 && (w.b - u.b).abs() < 1e-12);
-        assert!((w.b - 1.98).abs() < 1e-12 && (w.a - 1.03).abs() < 1e-12);
-        assert!((w.sb - 0.1 / 5f64.sqrt()).abs() < 1e-12); // σ/sqrt(Σ(x-x̄)²)
-        assert!(w.sa != u.sa);
-        assert_eq!(fit_series(&p[..2], ErrSpec::None).unwrap_err(), FitProblem::TooFew);
-        assert!(fit_series(&p[..2], ErrSpec::Column(2)).is_ok());
+        assert_eq!(w.names, vec!["a", "b"]);
+        let (wa, wb, ua, ub) = (w.values[0], w.values[1], u.values[0], u.values[1]);
+        assert!((wa - ua).abs() < 1e-12 && (wb - ub).abs() < 1e-12);
+        assert!((wb - 1.98).abs() < 1e-12 && (wa - 1.03).abs() < 1e-12);
+        assert!((w.sigmas[1] - 0.1 / 5f64.sqrt()).abs() < 1e-12); // σ/sqrt(Σ(x-x̄)²)
+        assert!(w.sigmas[0] != u.sigmas[0]);
+        assert_eq!(fit_series(&p[..2], ErrSpec::None, &lin).unwrap_err(), FitProblem::TooFew(2, 3));
+        assert!(fit_series(&p[..2], ErrSpec::Column(2), &lin).is_ok());
         let mut bad = p.clone();
         bad[2].ey = 0.0; // empty σ cell
-        assert_eq!(fit_series(&bad, ErrSpec::Column(2)).unwrap_err(), FitProblem::BadSigma);
-        assert!(fit_series(&bad, ErrSpec::None).is_ok());
+        assert_eq!(fit_series(&bad, ErrSpec::Column(2), &lin).unwrap_err(), FitProblem::BadSigma);
+        assert!(fit_series(&bad, ErrSpec::None, &lin).is_ok());
         let same = pts(&[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0)], 0.0);
-        assert_eq!(fit_series(&same, ErrSpec::None).unwrap_err(), FitProblem::SameX);
+        assert_eq!(fit_series(&same, ErrSpec::None, &lin).unwrap_err(), FitProblem::SameX);
+
+        // a function fit of a straight line gives the same as the linear fit
+        let func = |e: &str| FitModel::Function { expr: e.into(), init: vec![] };
+        for ey in [ErrSpec::Const(0.1), ErrSpec::None] {
+            let l = fit_series(&p, ey, &lin).unwrap();
+            let f = fit_series(&p, ey, &func("a + b*x")).unwrap();
+            for j in 0..2 {
+                assert!((f.values[j] - l.values[j]).abs() < 1e-8 && (f.sigmas[j] - l.sigmas[j]).abs() < 1e-8);
+            }
+            assert_eq!((f.dof, f.q.is_some()), (l.dof, l.q.is_some()));
+        }
+        // a constant: the (weighted) mean
+        let c = fit_series(&p, ErrSpec::None, &func("c")).unwrap();
+        assert!((c.values[0] - 4.0).abs() < 1e-9 && c.dof == 3);
+        // problems are reported, with the minimum number of points for this function
+        assert_eq!(fit_series(&p[..3], ErrSpec::None, &func("a+b*x+c*x^2")).unwrap_err(), FitProblem::TooFew(3, 4));
+        assert!(matches!(fit_series(&p, ErrSpec::None, &func("a*")).unwrap_err(), FitProblem::Model(_)));
+        assert_eq!(fit_series(&p, ErrSpec::None, &func("ln(x - c)")).unwrap_err(), FitProblem::Eval(0.0));
+        // initial values by name; a parameter not listed starts at 1
+        assert_eq!(initial_values(&["A".into(), "k".into()], &[("k".into(), 0.5), ("z".into(), 9.0)]), vec![1.0, 0.5]);
+        // remembered: the same fit twice gives the same result
+        let e = FitModel::Function { expr: "A*exp(k*x)".into(), init: vec![("A".into(), 1.0), ("k".into(), 0.5)] };
+        assert_eq!(fit_series(&p, ErrSpec::None, &e), fit_series(&p, ErrSpec::None, &e));
     }
 
     #[test]
     fn fit_curves() {
-        let f = fit_series(&pts(&[(1.0, -1.0), (2.0, 1.0), (3.0, 3.0)], 0.0), ErrSpec::None).unwrap(); // y = 2x - 3
+        let f = fit_series(&pts(&[(1.0, -1.0), (2.0, 1.0), (3.0, 3.0)], 0.0), ErrSpec::None, &FitModel::Linear).unwrap(); // y = 2x - 3
         assert_eq!(fit_curve(&f, 1.0, 3.0, false, false), vec![vec![(1.0, -1.0), (3.0, 3.0)]]);
         // log y: the part with y ≤ 0 (x ≤ 1.5) is left out
         let c = fit_curve(&f, 1.0, 3.0, false, true);
@@ -645,6 +810,15 @@ mod tests {
         let c = fit_curve(&f, 1.0, 100.0, true, false);
         assert_eq!(c[0].len(), 201);
         assert!((c[0][100].0 - 10.0).abs() < 1e-9 && (c[0][200].0 - 100.0).abs() < 1e-9);
+        // a function is sampled, and broken where it can't be calculated
+        let p = pts(&[(-4.0, 2.0), (-1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (4.0, 2.0)], 0.0);
+        let g = fit_series(&p, ErrSpec::None, &FitModel::Function { expr: "c*sqrt(x)".into(), init: vec![] });
+        assert!(matches!(g, Err(FitProblem::Eval(_)))); // not at x = -4
+        let p = pts(&[(1.0, 1.0), (4.0, 2.0), (9.0, 3.1)], 0.0);
+        let g = fit_series(&p, ErrSpec::None, &FitModel::Function { expr: "c*sqrt(x)".into(), init: vec![] }).unwrap();
+        let c = fit_curve(&g, -1.0, 9.0, false, false);
+        assert_eq!(c.len(), 1);
+        assert!(c[0][0].0 >= 0.0 && c[0].len() > 300);
     }
 
     #[test]

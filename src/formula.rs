@@ -428,6 +428,9 @@ pub enum ParseError {
     ExpectedSep(String),
     BadRange,
     UnknownName(String),
+    /// A name used as a function in a fit expression that isn't one, e.g.
+    /// `a(x+1)` for `a*(x+1)`.
+    UnknownFunction(String),
 }
 
 // ---------------------------------------------------------------- AST
@@ -444,6 +447,8 @@ pub enum Expr {
     Percent(Box<Expr>),
     Bin(&'static str, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// A free name in a fit expression (`x` or a parameter); see `parse_fit`.
+    Var(String),
 }
 
 impl Expr {
@@ -461,15 +466,48 @@ impl Expr {
             _ => {}
         }
     }
+
+    /// Free names (`Var`) in order of first appearance, without repeats.
+    pub fn vars(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::Var(n) => {
+                if !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+            Expr::Neg(e) | Expr::Percent(e) => e.vars(out),
+            Expr::Bin(_, a, b) => {
+                a.vars(out);
+                b.vars(out);
+            }
+            Expr::Call(_, args) => args.iter().for_each(|a| a.vars(out)),
+            _ => {}
+        }
+    }
 }
 
 struct Parser {
     t: Vec<Tok>,
     p: usize,
+    /// Fit-expression mode: names are variables, not cell references.
+    vars: bool,
 }
 
 pub fn parse(src: &str) -> Result<Expr, ParseError> {
-    let mut p = Parser { t: tokenize(src)?, p: 0 };
+    parse_mode(src, false)
+}
+
+/// Parse the function of a fit, such as `A*exp(-x/tau) + c`. Every name that
+/// isn't a function call (or TRUE/FALSE) is a variable (`Expr::Var`), so
+/// names like `a1` or `B2` are parameters here, not cells; there are no cell
+/// references or ranges. Function names are checked now, and the ones that
+/// make no sense in a fitted function (LINFIT, RANDNORM) are refused.
+pub fn parse_fit(src: &str) -> Result<Expr, ParseError> {
+    parse_mode(src, true)
+}
+
+fn parse_mode(src: &str, vars: bool) -> Result<Expr, ParseError> {
+    let mut p = Parser { t: tokenize(src)?, p: 0, vars };
     if p.t.is_empty() {
         return Err(ParseError::Empty);
     }
@@ -587,7 +625,18 @@ impl Parser {
                             }
                         }
                     }
-                    return Ok(Expr::Call(name.to_ascii_uppercase(), args));
+                    let up = name.to_ascii_uppercase();
+                    if self.vars && (!FUNCTIONS.contains(&up.as_str()) || up == "LINFIT" || up == "RANDNORM") {
+                        return Err(ParseError::UnknownFunction(name));
+                    }
+                    return Ok(Expr::Call(up, args));
+                }
+                if self.vars {
+                    return Ok(match name.to_ascii_uppercase().as_str() {
+                        "TRUE" => Expr::Bool(true),
+                        "FALSE" => Expr::Bool(false),
+                        _ => Expr::Var(name),
+                    });
                 }
                 if let Some(a) = CellRef::parse(&name) {
                     if self.peek() == Some(&Tok::Colon) {
@@ -665,6 +714,10 @@ pub trait CellSource {
     fn value(&self, r: CellRef) -> Value;
     /// Non-empty cells inside a rectangle, in row-major order.
     fn range_values(&self, tl: CellRef, br: CellRef) -> Vec<Value>;
+    /// Value of a free name (`Expr::Var`, fit expressions only).
+    fn var(&self, _name: &str) -> Option<f64> {
+        None
+    }
     /// Every cell of a rectangle, empty ones included, in row-major order,
     /// so that several ranges can be paired position by position.
     fn range_grid(&self, tl: CellRef, br: CellRef) -> Vec<Value> {
@@ -742,6 +795,7 @@ fn eval_inner(e: &Expr, src: &dyn CellSource) -> Result<Value, ErrKind> {
             }
         }
         Expr::Call(name, args) => call(name, args, src)?,
+        Expr::Var(n) => Value::Number(src.var(n).ok_or(ErrKind::Name)?),
     })
 }
 

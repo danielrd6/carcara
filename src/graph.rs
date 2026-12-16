@@ -2,15 +2,15 @@
 //! update, printing, image export). The data side lives in `plot.rs`.
 
 use crate::formula::{col_name, CellRef};
-use crate::i18n::{Lang, Texts};
-use crate::plot::{self, ErrSpec, FitProblem, PlotSpec, Point, Series, Style, MAX_SERIES};
-use crate::regress::Fit;
+use crate::i18n::Lang;
+use crate::nlfit::{self, ModelError};
+use crate::plot::{self, ErrSpec, FitModel, FitProblem, FitResult, PlotSpec, Point, Series, Style, MAX_SERIES};
 use crate::sheet::Sheet;
 use crate::{St, Ui};
 use fltk::{
     app,
     browser::HoldBrowser,
-    button::{Button, CheckButton},
+    button::{Button, CheckButton, RadioRoundButton},
     dialog, draw,
     draw::LineStyle,
     enums::{Align, CallbackTrigger, Color, Font, FrameType},
@@ -37,11 +37,18 @@ pub(crate) fn menu_label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&").replace('|', "¦")
 }
 
-pub(crate) fn fit_problem_text(p: FitProblem, t: &Texts) -> &'static str {
+pub(crate) fn fit_problem_text(p: &FitProblem, lang: Lang) -> String {
+    let t = lang.t();
     match p {
-        FitProblem::TooFew => t.g_fit_few,
-        FitProblem::SameX => t.g_fit_samex,
-        FitProblem::BadSigma => t.g_fit_sigma,
+        FitProblem::TooFew(w, wo) => t.g_fit_few.replacen("{}", &w.to_string(), 1).replacen("{}", &wo.to_string(), 1),
+        FitProblem::SameX => t.g_fit_samex.to_string(),
+        FitProblem::BadSigma => t.g_fit_sigma.to_string(),
+        FitProblem::Model(ModelError::Parse(e)) => t.g_fit_expr.replace("{}", &lang.parse_error(e)),
+        FitProblem::Model(ModelError::NoParams) => t.g_fit_noparams.to_string(),
+        FitProblem::Model(ModelError::TooMany(_)) => t.g_fit_toomany.replace("{}", &nlfit::MAX_PARAMS.to_string()),
+        FitProblem::Eval(x) => t.g_fit_eval.replace("{}", &crate::formula::format_number(*x)),
+        FitProblem::Singular => t.g_fit_singular.to_string(),
+        FitProblem::NoConvergence => t.g_fit_noconv.to_string(),
     }
 }
 
@@ -97,7 +104,7 @@ pub fn guess_spec(sheet: &Sheet, a: CellRef, b: CellRef, lang: Lang) -> PlotSpec
         ex,
         ey,
         style: Style::Points,
-        fit: false,
+        fit: None,
         row_from: 0,
         row_to: 0,
         mark: 0,
@@ -174,7 +181,7 @@ pub fn suggest_series(sheet: &Sheet, spec: &PlotSpec, lang: Lang) -> Series {
         ex: ErrSpec::None,
         ey: ErrSpec::None,
         style: Style::Points,
-        fit: false,
+        fit: None,
         row_from: from,
         row_to: to,
         mark: spec.free_mark(),
@@ -234,7 +241,7 @@ pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMod
     let t = lang.t();
     const W: i32 = 560;
     const FX: i32 = 124; // fields start here
-    let h = 404;
+    let h = 370;
     let title = match mode {
         SeriesMode::New => t.g_new,
         SeriesMode::Add => t.g_add_series,
@@ -285,10 +292,7 @@ pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMod
         style.add_choice(&menu_label(n));
     }
     style.set_value(Style::ALL.iter().position(|x| *x == initial.style).unwrap_or(0) as i32);
-    let mut fit = CheckButton::new(FX, row(7), W - FX - 10, 26, None);
-    fit.set_label(t.g_fit_tip);
-    fit.set_checked(initial.fit);
-    let mut summary = Frame::new(10, row(8) + 8, W - 20, 64, None);
+    let mut summary = Frame::new(10, row(7) + 8, W - 20, 64, None);
     summary.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
     summary.set_frame(FrameType::FlatBox);
     let mut cancel = Button::new(W - 330, h - 40, 110, 30, None);
@@ -301,10 +305,10 @@ pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMod
     });
     win.end();
 
-    let mark = initial.mark;
+    let (mark, fit) = (initial.mark, initial.fit.clone());
     let read = {
         let (name, xc, yc, exc, exv, eyc, eyv) = (name.clone(), xc.clone(), yc.clone(), exc.clone(), exv.clone(), eyc.clone(), eyv.clone());
-        let (from, to, style, fit) = (from.clone(), to.clone(), style.clone(), fit.clone());
+        let (from, to, style) = (from.clone(), to.clone(), style.clone());
         move || -> Result<Series, &'static str> {
             let f: usize = from.value().trim().parse().map_err(|_| t.g_bad_rows)?;
             let l: usize = to.value().trim().parse().map_err(|_| t.g_bad_rows)?;
@@ -318,7 +322,7 @@ pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMod
                 ex: choice_to_err(exc.value(), &exv.value()).map_err(|_| t.g_bad_const)?,
                 ey: choice_to_err(eyc.value(), &eyv.value()).map_err(|_| t.g_bad_const)?,
                 style: Style::ALL[(style.value().max(0) as usize).min(2)],
-                fit: fit.is_checked(),
+                fit: fit.clone(),
                 row_from: f - 1,
                 row_to: l - 1,
                 mark,
@@ -348,7 +352,7 @@ pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMod
             let (msg, warn, can) = match count() {
                 Err(e) => (e.to_string(), true, false),
                 Ok((_, e)) if e.points.is_empty() => (t.g_no_points.to_string(), true, false),
-                Ok((s, e)) => {
+                Ok((_, e)) => {
                     let mut msg = t.g_points.replace("{}", &e.points.len().to_string());
                     let mut warn = false;
                     if !e.skipped.is_empty() {
@@ -358,15 +362,6 @@ pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMod
                     if !e.nonpositive.is_empty() {
                         warn = true;
                         msg += &format!("\n{}", t.g_nonpos.replace("{}", &rows_list(&e.nonpositive)));
-                    }
-                    if s.fit {
-                        match plot::fit_series(&e.points, s.ey) {
-                            Ok(f) => msg += &format!("\na = {}   b = {}", plot::value_pm(f.a, f.sa), plot::value_pm(f.b, f.sb)),
-                            Err(fp) => {
-                                warn = true;
-                                msg += &format!("\n{}", t.g_fit_fail.replace("{}", fit_problem_text(fp, t)));
-                            }
-                        }
                     }
                     (msg, warn, true)
                 }
@@ -418,10 +413,6 @@ pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMod
     for c in [&mut exc, &mut eyc, &mut style] {
         let u = update.clone();
         c.set_callback(move |_| u());
-    }
-    {
-        let u = update.clone();
-        fit.set_callback(move |_| u());
     }
     for i in [&mut name, &mut exv, &mut eyv, &mut from, &mut to] {
         let u = update.clone();
@@ -584,6 +575,308 @@ pub fn props_dialog(lang: Lang, initial: &PlotSpec) -> Option<PlotSpec> {
     r
 }
 
+/// What the fit dialog holds for one data set while it is open.
+#[derive(Clone)]
+struct FitState {
+    /// 0 = no fit, 1 = straight line, 2 = function
+    kind: i32,
+    expr: String,
+    /// Initial values as typed, by parameter name. Names dropped from the
+    /// function are kept, so their values come back if the name does.
+    init: Vec<(String, String)>,
+}
+
+impl FitState {
+    fn from(fit: &Option<FitModel>) -> FitState {
+        match fit {
+            None => FitState { kind: 0, expr: String::new(), init: Vec::new() },
+            Some(FitModel::Linear) => FitState { kind: 1, expr: String::new(), init: Vec::new() },
+            Some(FitModel::Function { expr, init }) => FitState {
+                kind: 2,
+                expr: expr.clone(),
+                init: init.iter().map(|(n, v)| (n.clone(), crate::formula::format_number(*v))).collect(),
+            },
+        }
+    }
+
+    fn init_text(&self, name: &str) -> String {
+        self.init.iter().find(|(n, _)| n == name).map_or_else(|| "1".to_string(), |(_, v)| v.clone())
+    }
+
+    /// The fit this state describes, or a message saying what is wrong.
+    fn model(&self, lang: Lang) -> Result<Option<FitModel>, String> {
+        let t = lang.t();
+        match self.kind {
+            0 => Ok(None),
+            1 => Ok(Some(FitModel::Linear)),
+            _ => {
+                if self.expr.trim().is_empty() {
+                    return Err(t.g_fit_no_expr.to_string());
+                }
+                let m = nlfit::Model::parse(&self.expr).map_err(|e| fit_problem_text(&FitProblem::Model(e), lang))?;
+                let mut init = Vec::new();
+                for p in &m.params {
+                    let v = crate::formula::parse_number(self.init_text(p).trim()).ok_or_else(|| t.g_fit_bad_init.replace("{}", p))?;
+                    init.push((p.clone(), v));
+                }
+                Ok(Some(FitModel::Function { expr: self.expr.trim().to_string(), init }))
+            }
+        }
+    }
+}
+
+/// The "Ajuste" dialog: choose a data set, then no fit, a straight line,
+/// or a function typed by the user with initial values for its parameters.
+/// The fit is made live as things are typed. Returns the fit of every data
+/// set (in order), or None if cancelled. `sel` is the data set shown first.
+pub fn fit_dialog(st: &St, spec: &PlotSpec, sel: usize) -> Option<Vec<Option<FitModel>>> {
+    let lang = st.borrow().lang;
+    let t = lang.t();
+    const W: i32 = 600;
+    const FX: i32 = 124;
+    let h = 420;
+    let row = |i: i32| 12 + 34 * i;
+    let mut win = Window::default().with_size(W, h).with_label(t.g_fit_title);
+
+    label(10, row(0), 110, t.g_series);
+    let mut series = Choice::new(FX, row(0), 320, 26, None);
+    for s in &spec.series {
+        series.add_choice(&menu_label(&s.name));
+    }
+    label(10, row(1), 110, t.g_fit_kind);
+    let mut kinds = [
+        RadioRoundButton::new(FX, row(1), 120, 26, None),
+        RadioRoundButton::new(FX + 124, row(1), 190, 26, None),
+        RadioRoundButton::new(FX + 318, row(1), 150, 26, None),
+    ];
+    for (b, l) in kinds.iter_mut().zip([t.g_fit_none, t.g_fit_linear, t.g_fit_func]) {
+        b.set_label(l);
+    }
+    let mut ylab = Frame::new(FX - 40, row(2), 34, 26, None);
+    ylab.set_label("y =");
+    ylab.set_align(Align::Right | Align::Inside);
+    let mut expr = Input::new(FX, row(2), W - FX - 10, 26, None);
+    let mut hint = Frame::new(FX, row(3) - 4, W - FX - 10, 34, None);
+    hint.set_label(t.g_fit_hint);
+    hint.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
+    hint.set_label_color(Color::from_hex(0x555555));
+    hint.set_label_size(12);
+    let init_label = label(10, row(4) + 2, 110, t.g_fit_init);
+    let mut slots: Vec<(Frame, Input)> = Vec::new();
+    for k in 0..nlfit::MAX_PARAMS as i32 {
+        let (x, y) = (FX + 158 * (k % 3), row(4 + k / 3) + 2);
+        let mut f = Frame::new(x, y, 64, 26, None);
+        f.set_align(Align::Right | Align::Inside);
+        let i = Input::new(x + 68, y, 84, 26, None);
+        slots.push((f, i));
+    }
+    let mut summary = Frame::new(10, row(6) + 12, W - 20, 124, None);
+    summary.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
+    summary.set_frame(FrameType::FlatBox);
+    let mut cancel = Button::new(W - 330, h - 40, 110, 30, None);
+    cancel.set_label(t.cancel);
+    let mut ok = Button::new(W - 210, h - 40, 200, 30, None);
+    ok.set_label(t.g_ok_btn);
+    win.end();
+
+    let states: Rc<RefCell<Vec<FitState>>> = Rc::new(RefCell::new(spec.series.iter().map(|s| FitState::from(&s.fit)).collect()));
+    let cur = Rc::new(std::cell::Cell::new(sel.min(spec.series.len().saturating_sub(1))));
+    // parameter names now in the slots
+    let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let slots = Rc::new(RefCell::new(slots));
+
+    // widgets → state of the current data set
+    let store = {
+        let (states, cur, shown, slots, kinds, expr) = (states.clone(), cur.clone(), shown.clone(), slots.clone(), kinds.clone(), expr.clone());
+        move || {
+            let mut sts = states.borrow_mut();
+            let s = &mut sts[cur.get()];
+            s.kind = kinds.iter().position(|b| b.is_toggled()).unwrap_or(0) as i32;
+            s.expr = expr.value();
+            for (name, (_, inp)) in shown.borrow().iter().zip(slots.borrow().iter()) {
+                match s.init.iter_mut().find(|(n, _)| n == name) {
+                    Some(e) => e.1 = inp.value(),
+                    None => s.init.push((name.clone(), inp.value())),
+                }
+            }
+        }
+    };
+    let store = Rc::new(store);
+
+    // one field per parameter of the function as it stands; while the
+    // function can't be read the fields stay as they were
+    let refresh_params = {
+        let (states, cur, shown, slots, expr) = (states.clone(), cur.clone(), shown.clone(), slots.clone(), expr.clone());
+        move || {
+            let Ok(m) = nlfit::Model::parse(&expr.value()) else { return };
+            let s = states.borrow()[cur.get()].clone();
+            for (k, (f, i)) in slots.borrow_mut().iter_mut().enumerate() {
+                match m.params.get(k) {
+                    Some(name) => {
+                        f.set_label(&format!("{} =", name));
+                        i.set_value(&s.init_text(name));
+                        f.show();
+                        i.show();
+                    }
+                    None => {
+                        f.hide();
+                        i.hide();
+                    }
+                }
+            }
+            *shown.borrow_mut() = m.params;
+        }
+    };
+    let refresh_params = Rc::new(refresh_params);
+
+    let update = {
+        let (states, cur, slots, kinds, ok) = (states.clone(), cur.clone(), slots.clone(), kinds.clone(), ok.clone());
+        let (expr, summary, ylab, hint) = (expr.clone(), summary.clone(), ylab.clone(), hint.clone());
+        let store = store.clone();
+        let (st, spec) = (st.clone(), spec.clone());
+        move || {
+            let (mut expr, mut summary, mut ylab, mut hint, mut init_label) = (expr.clone(), summary.clone(), ylab.clone(), hint.clone(), init_label.clone());
+            store();
+            let func = kinds[2].is_toggled();
+            for w in [&mut expr as &mut dyn WidgetExt, &mut ylab, &mut hint, &mut init_label] {
+                if func { w.activate() } else { w.deactivate() }
+            }
+            for (f, i) in slots.borrow_mut().iter_mut() {
+                if func { f.activate(); i.activate() } else { f.deactivate(); i.deactivate() }
+            }
+            let sts = states.borrow();
+            let i = cur.get();
+            let se = &spec.series[i];
+            let pts = st.try_borrow().map(|s| plot::extract(&s.sheet, &spec, se).points).unwrap_or_default();
+            let (msg, warn) = match sts[i].model(lang) {
+                Err(e) => (e, true),
+                Ok(None) => (t.g_points.replace("{}", &pts.len().to_string()), false),
+                Ok(Some(m)) => {
+                    let mut msg = t.g_points.replace("{}", &pts.len().to_string());
+                    msg += " · ";
+                    msg += if se.ey != ErrSpec::None { t.g_fit_weighted } else { t.g_fit_unweighted };
+                    match plot::fit_series(&pts, se.ey, &m) {
+                        Ok(f) => {
+                            let pm: Vec<String> =
+                                (0..f.names.len()).map(|k| format!("{} = {}", f.names[k], plot::value_pm(f.values[k], f.sigmas[k]))).collect();
+                            for pair in pm.chunks(2) {
+                                msg += &format!("\n{}", pair.join("      "));
+                            }
+                            let sig3 = |v: f64| crate::formula::format_number_sig(v, 3);
+                            if f.dof > 0 {
+                                msg += "\n";
+                                if f.weighted {
+                                    msg += &format!("χ²/ν = {}/{} = {}", sig3(f.chi2), f.dof, sig3(f.chi2 / f.dof as f64));
+                                    if let Some(q) = f.q {
+                                        msg += &format!("      Q = {}", sig3(q));
+                                    }
+                                } else {
+                                    msg += &t.g_fit_sres.replace("{}", &sig3((f.chi2 / f.dof as f64).sqrt()));
+                                }
+                            }
+                            (msg, false)
+                        }
+                        Err(p) => (format!("{}\n{}", msg, t.g_fit_fail.replace("{}", &fit_problem_text(&p, lang))), true),
+                    }
+                }
+            };
+            summary.set_label(&msg);
+            summary.set_color(if warn { Color::from_hex(0xfdf3d0) } else { Color::from_hex(0xe8f3e8) });
+            summary.redraw();
+            // OK needs every data set's fit to make sense (a fit that fails
+            // on the data is fine: the graph says why)
+            let bad = sts.iter().enumerate().find_map(|(k, s)| s.model(lang).err().map(|e| (k, e)));
+            let mut ok = ok.clone();
+            match bad {
+                None => ok.activate(),
+                Some((k, e)) => {
+                    ok.deactivate();
+                    if k != i {
+                        summary.set_label(&format!("{}\n\n{}: {}", msg, spec.series[k].name, e));
+                        summary.set_color(Color::from_hex(0xfdf3d0));
+                    }
+                }
+            }
+        }
+    };
+    let update = Rc::new(update);
+
+    // state of data set i → widgets
+    let load = {
+        let (states, cur, shown, refresh_params, update) = (states.clone(), cur.clone(), shown.clone(), refresh_params.clone(), update.clone());
+        let (kinds, expr, slots) = (kinds.clone(), expr.clone(), slots.clone());
+        move |i: usize| {
+            let (mut kinds, mut expr) = (kinds.clone(), expr.clone());
+            cur.set(i);
+            shown.borrow_mut().clear();
+            let s = states.borrow()[i].clone();
+            for (k, b) in kinds.iter_mut().enumerate() {
+                b.set_value(k as i32 == s.kind);
+            }
+            expr.set_value(&s.expr);
+            if nlfit::Model::parse(&s.expr).is_err() {
+                for (f, i) in slots.borrow_mut().iter_mut() {
+                    f.hide();
+                    i.hide();
+                }
+            }
+            refresh_params();
+            update();
+        }
+    };
+    let load = Rc::new(load);
+
+    {
+        let load = load.clone();
+        series.set_callback(move |c| load(c.value().max(0) as usize));
+    }
+    for (k, b) in kinds.iter_mut().enumerate() {
+        let (u, e) = (update.clone(), expr.clone());
+        b.set_callback(move |_| {
+            u();
+            if k == 2 {
+                let _ = e.clone().take_focus();
+            }
+        });
+    }
+    {
+        let (store, refresh_params, update) = (store.clone(), refresh_params.clone(), update.clone());
+        expr.set_trigger(CallbackTrigger::Changed);
+        expr.set_callback(move |_| {
+            store(); // keep values typed under the names as they were
+            refresh_params();
+            update();
+        });
+    }
+    for (_, i) in slots.borrow_mut().iter_mut() {
+        let u = update.clone();
+        i.set_trigger(CallbackTrigger::Changed);
+        i.set_callback(move |_| u());
+    }
+    series.set_value(cur.get() as i32);
+    load(cur.get());
+
+    let result: Rc<RefCell<Option<Vec<Option<FitModel>>>>> = Rc::new(RefCell::new(None));
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    {
+        let (mut w, result, states, store) = (win.clone(), result.clone(), states.clone(), store.clone());
+        ok.set_callback(move |_| {
+            store();
+            let models: Result<Vec<_>, _> = states.borrow().iter().map(|s| s.model(lang)).collect();
+            if let Ok(m) = models {
+                *result.borrow_mut() = Some(m);
+                w.hide();
+            }
+        });
+    }
+    run_modal(&mut win);
+    let r = result.borrow_mut().take();
+    r
+}
+
 fn win_bg() -> Color {
     Color::BackGround
 }
@@ -636,9 +929,9 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
 
     let data: Vec<Vec<Point>> = spec.series.iter().map(|s| plot::extract(sheet, spec, s).points).collect();
     let all: Vec<Point> = data.iter().flatten().copied().collect();
-    // straight-line fits of the data sets that ask for one, from the plotted points
-    let fits: Vec<Option<Result<Fit, FitProblem>>> =
-        spec.series.iter().zip(&data).map(|(s, pts)| s.fit.then(|| plot::fit_series(pts, s.ey))).collect();
+    // fits of the data sets that have one, from the plotted points
+    let fits: Vec<Option<Result<FitResult, FitProblem>>> =
+        spec.series.iter().zip(&data).map(|(s, pts)| s.fit.as_ref().map(|m| plot::fit_series(pts, s.ey, m))).collect();
 
     // title
     let mut top = y + 12;
@@ -678,8 +971,8 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
     let fx = |v: f64| left + (ax.frac(v) * pw as f64).round() as i32;
     let fy = |v: f64| bottom - (ay.frac(v) * ph as f64).round() as i32;
 
-    // fitted lines in pixels, over each data set's x range (clamped so a
-    // log-axis curve heading to y = 0 stays within what FLTK can draw)
+    // fitted curves in pixels, over each data set's x range (clamped so a
+    // curve heading off to infinity stays within what FLTK can draw)
     let to_px = |(vx, vy): (f64, f64)| (fx(vx).clamp(-30000, 30000), fy(vy).clamp(-30000, 30000));
     let curves: Vec<(usize, Vec<Vec<(i32, i32)>>)> = fits
         .iter()
@@ -843,28 +1136,28 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
         }
     }
 
-    // box with the fitted coefficients: "a = 1.03 ± 0.05" etc. With several
-    // data sets each fit is headed by its name and a sample of its line.
+    // box with the fitted function and parameters: "y = a + b·x",
+    // "a = 1.03 ± 0.05" etc. With several data sets each fit is headed by
+    // its name and a sample of its line.
     if fits.iter().any(Option::is_some) {
         let t = lang.t();
         let multi = spec.series.len() > 1;
         // (sample of data set i, x offset, text)
         let mut lines: Vec<(Option<usize>, i32, String)> = Vec::new();
-        if fits.iter().any(|f| matches!(f, Some(Ok(_)))) {
-            lines.push((None, 8, "y = a + b·x".to_string()));
-        }
         let ind = if multi { 38 } else { 8 };
         for (i, f) in fits.iter().enumerate() {
-            let Some(f) = f else { continue };
+            let (Some(f), Some(model)) = (f, &spec.series[i].fit) else { continue };
             if multi {
                 lines.push((Some(i), 38, spec.series[i].name.clone()));
             }
             match f {
                 Ok(f) => {
-                    lines.push((None, ind, format!("a = {}", plot::value_pm(f.a, f.sa))));
-                    lines.push((None, ind, format!("b = {}", plot::value_pm(f.b, f.sb))));
+                    lines.push((None, ind, model.equation()));
+                    for k in 0..f.names.len() {
+                        lines.push((None, ind, format!("{} = {}", f.names[k], plot::value_pm(f.values[k], f.sigmas[k]))));
+                    }
                 }
-                Err(p) => lines.push((None, ind, t.g_fit_fail.replace("{}", fit_problem_text(*p, t)))),
+                Err(p) => lines.push((None, ind, t.g_fit_fail.replace("{}", &fit_problem_text(p, lang)))),
             }
         }
         draw::set_font(Font::Helvetica, 13);
@@ -900,8 +1193,8 @@ pub struct GraphWin {
     pub win: Window,
     pub view: Frame,
     pub spec: Rc<RefCell<PlotSpec>>,
-    /// axes and titles, save image, print | add, edit, remove, up, down
-    buttons: [Button; 8],
+    /// axes and titles, fit, save image, print | add, edit, remove, up, down
+    buttons: [Button; 9],
     list: HoldBrowser,
     list_label: Frame,
     pub number: usize,
@@ -911,14 +1204,16 @@ impl GraphWin {
     pub fn relabel(&mut self, lang: Lang) {
         let t = lang.t();
         let props = format!("{}...", t.g_props);
-        for (b, l) in self.buttons.iter_mut().zip([props.as_str(), t.g_save_img, t.g_print, t.g_add_btn, t.g_edit_btn, t.g_remove]) {
+        let labels = [props.as_str(), t.g_fit_btn, t.g_save_img, t.g_print, t.g_add_btn, t.g_edit_btn, t.g_remove];
+        for (b, l) in self.buttons.iter_mut().zip(labels) {
             b.set_label(l);
         }
-        self.buttons[6].set_label("@8->");
-        self.buttons[6].set_tooltip(t.g_up);
-        self.buttons[7].set_label("@2->");
-        self.buttons[7].set_tooltip(t.g_down);
-        self.buttons[3].set_tooltip(&t.g_max_series.replace("{}", &MAX_SERIES.to_string()));
+        self.buttons[7].set_label("@8->");
+        self.buttons[7].set_tooltip(t.g_up);
+        self.buttons[8].set_label("@2->");
+        self.buttons[8].set_tooltip(t.g_down);
+        self.buttons[1].set_tooltip(t.g_fit_title);
+        self.buttons[4].set_tooltip(&t.g_max_series.replace("{}", &MAX_SERIES.to_string()));
         self.list_label.set_label(t.g_series_list);
         let spec = self.spec.borrow();
         let title = if spec.title.trim().is_empty() {
@@ -952,8 +1247,9 @@ impl GraphWin {
     fn update_buttons(&mut self) {
         let n = self.spec.borrow().series.len();
         let sel = self.selected();
-        let states = [n < MAX_SERIES, sel.is_some(), sel.is_some(), sel.is_some_and(|i| i > 0), sel.is_some_and(|i| i + 1 < n)];
-        for (b, on) in self.buttons[3..].iter_mut().zip(states) {
+        let states = [n > 0, n < MAX_SERIES, sel.is_some(), sel.is_some(), sel.is_some_and(|i| i > 0), sel.is_some_and(|i| i + 1 < n)];
+        let fit_add_edit = [1, 4, 5, 6, 7, 8].map(|k| self.buttons[k].clone());
+        for (mut b, on) in fit_add_edit.into_iter().zip(states) {
             if on { b.activate() } else { b.deactivate() }
         }
     }
@@ -1039,10 +1335,12 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
     bar.set_margin(4);
     bar.set_pad(6);
     let props = Button::default();
+    let fit = Button::default();
     let save = Button::default();
     let print = Button::default();
     Frame::default();
     bar.fixed(&props, 170);
+    bar.fixed(&fit, 110);
     bar.fixed(&save, 150);
     bar.fixed(&print, 110);
     bar.end();
@@ -1092,7 +1390,7 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
         win: win.clone(),
         view: view.clone(),
         spec: spec.clone(),
-        buttons: [props, save, print, add, edit, remove, up, down],
+        buttons: [props, fit, save, print, add, edit, remove, up, down],
         list,
         list_label,
         number,
@@ -1114,18 +1412,36 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
             }
         });
     }
+    // fits
     {
         let (st, g2) = (st.clone(), g.clone());
-        g.buttons[1].set_callback(move |_| save_image(&st, &g2));
+        g.buttons[1].set_callback(move |_| {
+            let mut g3 = g2.clone();
+            let cur = g3.spec.borrow().clone();
+            if cur.series.is_empty() {
+                return;
+            }
+            let sel = g3.selected().unwrap_or(0);
+            if let Some(models) = fit_dialog(&st, &cur, sel) {
+                for (s, m) in g3.spec.borrow_mut().series.iter_mut().zip(models) {
+                    s.fit = m;
+                }
+                g3.view.redraw();
+            }
+        });
     }
     {
         let (st, g2) = (st.clone(), g.clone());
-        g.buttons[2].set_callback(move |_| print_graph(&st, &g2));
+        g.buttons[2].set_callback(move |_| save_image(&st, &g2));
+    }
+    {
+        let (st, g2) = (st.clone(), g.clone());
+        g.buttons[3].set_callback(move |_| print_graph(&st, &g2));
     }
     // add a data set
     {
         let (st, g2) = (st.clone(), g.clone());
-        g.buttons[3].set_callback(move |_| {
+        g.buttons[4].set_callback(move |_| {
             let mut g3 = g2.clone();
             let cur = g3.spec.borrow().clone();
             if cur.series.len() >= MAX_SERIES {
@@ -1150,10 +1466,10 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
     }
     {
         let (st, g2) = (st.clone(), g.clone());
-        g.buttons[4].set_callback(move |_| edit_selected(&st, &g2));
+        g.buttons[5].set_callback(move |_| edit_selected(&st, &g2));
     }
     // remove, move up, move down
-    for (k, delta) in [(5, 0i32), (6, -1), (7, 1)] {
+    for (k, delta) in [(6, 0i32), (7, -1), (8, 1)] {
         let g2 = g.clone();
         g.buttons[k].set_callback(move |_| {
             let mut g3 = g2.clone();

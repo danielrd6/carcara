@@ -4,6 +4,7 @@
 mod formula;
 mod graph;
 mod i18n;
+mod nlfit;
 mod plot;
 mod regdialog;
 mod regress;

@@ -150,11 +150,11 @@ A data set keeps its colour and marker when others are removed or moved.
 
 **Data set dialog:** name, X and Y columns, an uncertainty for each axis
 (*none*, a *constant* such as the instrument resolution, or a *column* with one
-value per point), the rows, the style and the linear fit. The rows are filled
+value per point), the rows and the style. The rows are filled
 in from the numbers in the chosen columns and follow column changes until you
 edit them. Text just above the data (the column header) names the data set
 and the axis labels. A summary at the bottom says how many points there are,
-lists rows skipped because of text or errors, and shows the fit's a and b.
+and lists rows skipped because of text or errors.
 Blank rows are skipped silently. An empty σ cell counts as zero.
 
 **Eixos e títulos...** sets the title, the axis labels, and for each axis the
@@ -178,17 +178,38 @@ dotted...) so it stays distinguishable when printed in black and white.
 * an error bar reaching zero or below runs off the edge of the graph, with no
   cap at that end.
 
-**Linear fit:** tick *Ajuste linear* in a data set's dialog to draw its straight-line fit
-y = a + b·x, in the data set's colour, from its smallest to its largest x. It
-is the same fit as *Análise → Regressão linear* (NR §15.2), made from the
-points in the graph: weighted by σY when the data set has one (constant or
-column), unweighted otherwise; σX is not used. A box in a corner of the graph
-(the one hiding the fewest points) gives a ± σa and b ± σb, with σ rounded to
-two significant figures and the value to the same decimal place. With several
-data sets, each fit in the box is headed by its name and a sample of its line.
-If a fit can't be made (too few points, all x equal, or σY ≤ 0 or empty for
-some point), the box and the dialog summary say why. On log axes the straight
-line is drawn as the curve it becomes.
+**Ajuste... (fits):** the button on the graph window's toolbar opens the fit
+dialog. Choose a data set, then *Nenhum* (no fit), *Reta* (straight line
+y = a + b·x) or *Função* (a function you type). Switching to another data set
+keeps what you set for the previous one; *OK* applies the fits of all of them.
+
+* **Straight line:** the same fit as *Análise → Regressão linear*
+  (NR §15.2, analytical).
+* **Function:** type the right-hand side of y = f(x), using `x` and names of
+  your choice for the parameters, with the spreadsheet's operators and
+  functions: `A*exp(-x/tau) + c`, `a + b*x + c*x^2`, `A*sin(w*x + phi)`,
+  `k*x^n`. Names are case-sensitive and may contain digits (`a1`, `B2` are
+  parameters here, not cells); multiplication needs `*`. Up to 6 parameters.
+  A field appears for the initial value of each (1 by default). The fit is
+  made by the Levenberg–Marquardt method (NR §15.5) from those values, so a
+  function with several minima (a sine's frequency, for example) needs
+  initial values near the answer.
+
+Both kinds are fitted to the points in the graph: weighted by σY when the data
+set has one (constant or column), unweighted otherwise, with the uncertainties
+then scaled by the scatter of the residuals; σX is not used. The dialog shows
+the result as you type: each parameter ± its uncertainty, χ²/ν and Q with σY,
+or the standard deviation of the residuals without. Errors in the function, an
+invalid initial value, too few points, a function that can't be calculated at
+some x with the initial values (`ln(x - c)` below x = c...), redundant
+parameters (`a*b*x`) or a fit that doesn't converge are reported there.
+
+The curve is drawn in the data set's colour, from its smallest to its largest
+x (broken where the function can't be calculated, or where y ≤ 0 on a log y
+axis). A box in a corner of the graph (the one hiding the fewest points) gives
+the function and its parameters, σ rounded to two significant figures and the
+value to the same decimal place; with several data sets, each fit is headed by
+its name and a sample of its line. If a fit can't be made, the box says why.
 
 Graph windows update live as the sheet changes. Each one also has:
 * **Save image...** for PNG or SVG (at the window's size);
@@ -247,15 +268,20 @@ Pasted data is never converted.
 
 ## Code layout
 
-* `src/formula.rs`: tokenizer, parser, evaluator, reference shifting. Has no GUI code.
+* `src/formula.rs`: tokenizer, parser (also for fit functions), evaluator,
+  reference shifting. Has no GUI code.
 * `src/sheet.rs`: cell storage, recalculation in dependency order (no
   recursion, cycle detection), CSV/clipboard I/O, unit tests.
 * `src/i18n.rs`: all user-visible text in pt-BR, en and es, plus the saved language setting.
 * `src/plot.rs`: graph model, with no GUI code: data sets, reading points from the
   sheet, axis ranges and ticks, and the fits drawn on graphs (`fit_series`,
   `fit_curve`, `value_pm`).
-* `src/graph.rs`: graph window (with the list of data sets), the data set and
-  axes-and-titles dialogs, drawing, printing, PNG/SVG export.
+* `src/graph.rs`: graph window (with the list of data sets), the data set,
+  axes-and-titles and fit dialogs, drawing, printing, PNG/SVG export.
+* `src/nlfit.rs`: fit of a function typed by the user (Levenberg–Marquardt,
+  NR §15.5, numerical derivatives), with no GUI code. The function is parsed
+  by `formula.rs` in its fit mode (`parse_fit`: names are variables, not
+  cells). Tests compare against the straight-line fit and SciPy's `curve_fit`.
 * `src/regress.rs`: straight-line fit (NR §15.2) and incomplete gamma Q, with
   no GUI code. Tests compare against closed-form formulas and NumPy/SciPy.
 * `src/regdialog.rs`: regression dialog and the results table.
