@@ -125,10 +125,9 @@ Start with `=`. Arguments may be separated with `;` or `,`.
 examples, edge cases and error values.
 
 ### Graphs
-*Gráfico → Novo gráfico...* (Ctrl+G) opens a dialog with up to five data sets,
-each with its own X and Y columns and uncertainties. For each axis the
-uncertainty can be *none*, a *constant* (e.g. instrument resolution) or a
-*column* with one value per point. The dialog is filled in from the selection:
+*Gráfico → Novo gráfico...* (Ctrl+G) opens a graph window. With two or more
+columns of numbers selected, the graph appears straight away with data sets
+guessed from the selection:
 
 | Columns selected | Becomes |
 |---|---|
@@ -136,22 +135,40 @@ uncertainty can be *none*, a *constant* (e.g. instrument resolution) or a
 | 3 | X, Y, σY |
 | 4 | X, σX, Y, σY |
 | 5 or more | X, then one data set per remaining column |
-| 1 or none | the first two columns that contain numbers |
 
-The row range covers the numbers found. Text just above the data (the column
-header) names the data set and the axis labels. A summary at the bottom says how
-many points each data set has and lists rows that were skipped because of text
-or errors. Blank rows are skipped silently, so data sets of different lengths
-work. An empty σ cell counts as zero.
+With one column or a single cell selected, the dialog for the first data set
+opens first (button *Fazer o gráfico*), suggesting the first two columns that
+contain numbers.
 
-**Style:** each data set has a *Estilo* (style) column: *Pontos* (points,
+The window has the graph on the left and the list of data sets on the right
+(up to five), each shown with a sample of its marker and line:
+* **Adicionar...** opens the data set dialog for a new one, suggesting the
+  next column not used yet;
+* **Editar...** (or a double click on the list) edits the selected data set;
+* **Remover**, and the arrows to change the order (legend order).
+A data set keeps its colour and marker when others are removed or moved.
+
+**Data set dialog:** name, X and Y columns, an uncertainty for each axis
+(*none*, a *constant* such as the instrument resolution, or a *column* with one
+value per point), the rows, the style and the linear fit. The rows are filled
+in from the numbers in the chosen columns and follow column changes until you
+edit them. Text just above the data (the column header) names the data set
+and the axis labels. A summary at the bottom says how many points there are,
+lists rows skipped because of text or errors, and shows the fit's a and b.
+Blank rows are skipped silently. An empty σ cell counts as zero.
+
+**Eixos e títulos...** sets the title, the axis labels, and for each axis the
+limits (*mín*, *máx*; blank = automatic, from the data plus a 5% margin) and a
+log scale. One limit can be fixed and the other left automatic.
+
+**Style:** each data set has a *Estilo* (style): *Pontos* (points,
 the default), *Linhas* (lines) or *Linhas e pontos* (lines and points). Lines
 join the points in row order, as in Excel or LibreOffice, so sort the rows by X
 if you want a curve from left to right. Error bars are drawn in every style.
 With lines only, each data set has its own dash pattern (solid, dashed,
 dotted...) so it stays distinguishable when printed in black and white.
 
-**Log scales:** tick "Escala log em X" and/or "Escala log em Y" in the dialog
+**Log scales:** tick *Escala log* for X and/or Y in *Eixos e títulos*
 (any combination: log-log or semi-log). On a log axis:
 * points with a value ≤ 0 can't be drawn; they are left out and the summary
   lists their rows;
@@ -161,7 +178,7 @@ dotted...) so it stays distinguishable when printed in black and white.
 * an error bar reaching zero or below runs off the edge of the graph, with no
   cap at that end.
 
-**Linear fit:** tick *Ajuste* on a data set to draw its straight-line fit
+**Linear fit:** tick *Ajuste linear* in a data set's dialog to draw its straight-line fit
 y = a + b·x, in the data set's colour, from its smallest to its largest x. It
 is the same fit as *Análise → Regressão linear* (NR §15.2), made from the
 points in the graph: weighted by σY when the data set has one (constant or
@@ -173,8 +190,7 @@ If a fit can't be made (too few points, all x equal, or σY ≤ 0 or empty for
 some point), the box and the dialog summary say why. On log axes the straight
 line is drawn as the curve it becomes.
 
-Graph windows update live as the sheet changes. Each one has:
-* **Edit...** to reopen the dialog;
+Graph windows update live as the sheet changes. Each one also has:
 * **Save image...** for PNG or SVG (at the window's size);
 * **Print...** using the system print dialog, scaled to fit the page. Choose
   "Microsoft Print to PDF" on Windows to get a PDF.
@@ -238,7 +254,8 @@ Pasted data is never converted.
 * `src/plot.rs`: graph model, with no GUI code: data sets, reading points from the
   sheet, axis ranges and ticks, and the fits drawn on graphs (`fit_series`,
   `fit_curve`, `value_pm`).
-* `src/graph.rs`: graph dialog, graph windows, drawing, printing, PNG/SVG export.
+* `src/graph.rs`: graph window (with the list of data sets), the data set and
+  axes-and-titles dialogs, drawing, printing, PNG/SVG export.
 * `src/regress.rs`: straight-line fit (NR §15.2) and incomplete gamma Q, with
   no GUI code. Tests compare against closed-form formulas and NumPy/SciPy.
 * `src/regdialog.rs`: regression dialog and the results table.

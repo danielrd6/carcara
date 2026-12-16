@@ -46,19 +46,35 @@ pub struct Series {
     pub style: Style,
     /// Draw the straight-line fit y = a + b·x of this data set.
     pub fit: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlotSpec {
-    pub series: Vec<Series>,
     /// First and last sheet row (0-based, inclusive) to read.
     pub row_from: usize,
     pub row_to: usize,
+    /// Colour and marker shape (0..MAX_SERIES). Kept with the data set, so
+    /// removing or reordering others doesn't change how it looks.
+    pub mark: usize,
+}
+
+/// Whole-graph properties plus the data sets.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlotSpec {
+    pub series: Vec<Series>,
     pub title: String,
     pub x_label: String,
     pub y_label: String,
     pub x_log: bool,
     pub y_log: bool,
+    /// Fixed axis limits; None = automatic (data range + margin).
+    pub x_min: Option<f64>,
+    pub x_max: Option<f64>,
+    pub y_min: Option<f64>,
+    pub y_max: Option<f64>,
+}
+
+impl PlotSpec {
+    /// Colour/marker for a new data set: the first one no data set uses.
+    pub fn free_mark(&self) -> usize {
+        (0..MAX_SERIES).find(|m| self.series.iter().all(|s| s.mark != *m)).unwrap_or(self.series.len() % MAX_SERIES)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,7 +113,7 @@ fn number(sheet: &Sheet, row: usize, col: usize) -> Result<Option<f64>, ()> {
 /// negative uncertainty is taken as its absolute value.
 pub fn extract(sheet: &Sheet, spec: &PlotSpec, s: &Series) -> Extracted {
     let mut out = Extracted::default();
-    if spec.row_to < spec.row_from {
+    if s.row_to < s.row_from {
         return out;
     }
     let err_of = |e: ErrSpec, row: usize| -> Result<Option<f64>, ()> {
@@ -107,7 +123,7 @@ pub fn extract(sheet: &Sheet, spec: &PlotSpec, s: &Series) -> Extracted {
             ErrSpec::Column(c) => number(sheet, row, c).map(|v| v.map(f64::abs)),
         }
     };
-    for row in spec.row_from..=spec.row_to {
+    for row in s.row_from..=s.row_to {
         let x = number(sheet, row, s.x_col);
         let y = number(sheet, row, s.y_col);
         let ex = err_of(s.ex, row);
@@ -305,8 +321,13 @@ pub fn make_log_axis(lo: f64, hi: f64, target_ticks: usize) -> Axis {
         l1 = mid + 0.1;
     }
     let pad = (l1 - l0) * 0.05;
-    let (l0, l1) = (l0 - pad, l1 + pad);
-    let (min, max) = (10f64.powf(l0), 10f64.powf(l1));
+    log_axis_between(10f64.powf(l0 - pad), 10f64.powf(l1 + pad), target_ticks)
+}
+
+/// Logarithmic axis from exactly `min` to `max` (both > 0), ticks as in
+/// `make_log_axis`.
+pub fn log_axis_between(min: f64, max: f64, target_ticks: usize) -> Axis {
+    let (l0, l1) = (min.log10(), max.log10());
     let span = l1 - l0;
     let decade_step = ((span / target_ticks.max(1) as f64).ceil() as i64).max(1);
     let (k0, k1) = (l0.floor() as i64, l1.ceil() as i64);
@@ -411,7 +432,11 @@ pub fn make_axis(lo: f64, hi: f64, target_ticks: usize) -> Axis {
         hi += d;
     }
     let pad = (hi - lo) * 0.05;
-    let (min, max) = (lo - pad, hi + pad);
+    axis_between(lo - pad, hi + pad, target_ticks)
+}
+
+/// Linear axis from exactly `min` to `max`, with round ticks inside.
+pub fn axis_between(min: f64, max: f64, target_ticks: usize) -> Axis {
     let step = nice_step(max - min, target_ticks);
     let first = (min / step - 1e-9).ceil() as i64;
     let last = (max / step + 1e-9).floor() as i64;
@@ -423,6 +448,22 @@ pub fn make_axis(lo: f64, hi: f64, target_ticks: usize) -> Axis {
         })
         .collect();
     Axis { min, max, ticks, minor: Vec::new(), step, log: false }
+}
+
+/// Axis for the data range [lo, hi], with the user's fixed limits where
+/// given. A fixed limit replaces that end of the automatic axis (margin
+/// included); limits that don't make sense (min ≥ max, ≤ 0 on a log axis)
+/// fall back to automatic.
+pub fn axis_for(lo: f64, hi: f64, fix_min: Option<f64>, fix_max: Option<f64>, log: bool, target_ticks: usize) -> Axis {
+    let auto = if log { make_log_axis(lo, hi, target_ticks) } else { make_axis(lo, hi, target_ticks) };
+    if fix_min.is_none() && fix_max.is_none() {
+        return auto;
+    }
+    let (min, max) = (fix_min.unwrap_or(auto.min), fix_max.unwrap_or(auto.max));
+    if !(min < max && min.is_finite() && max.is_finite()) || (log && min <= 0.0) {
+        return auto;
+    }
+    if log { log_axis_between(min, max, target_ticks) } else { axis_between(min, max, target_ticks) }
 }
 
 /// Tick label: just enough decimals for the step; scientific for extremes.
@@ -458,17 +499,12 @@ mod tests {
         sh
     }
 
-    fn spec(from: usize, to: usize, s: Series) -> PlotSpec {
-        PlotSpec {
-            series: vec![s],
-            row_from: from,
-            row_to: to,
-            title: String::new(),
-            x_label: String::new(),
-            y_label: String::new(),
-            x_log: false,
-            y_log: false,
-        }
+    fn ser(x_col: usize, y_col: usize, ex: ErrSpec, ey: ErrSpec, style: Style, row_from: usize, row_to: usize) -> Series {
+        Series { name: String::new(), x_col, y_col, ex, ey, style, fit: false, row_from, row_to, mark: 0 }
+    }
+
+    fn spec(s: Series) -> PlotSpec {
+        PlotSpec { series: vec![s], ..Default::default() }
     }
 
     #[test]
@@ -482,8 +518,8 @@ mod tests {
             &["1.5", "=2*5", ""],
             &["2", "=1/0", "0.1"],
         ]);
-        let s = Series { name: "a".into(), x_col: 0, y_col: 1, ex: ErrSpec::Const(-0.05), ey: ErrSpec::Column(2), style: Style::Points, fit: false };
-        let e = extract(&sh, &spec(1, 6, s.clone()), &s);
+        let s = ser(0, 1, ErrSpec::Const(-0.05), ErrSpec::Column(2), Style::Points, 1, 6);
+        let e = extract(&sh, &spec(s.clone()), &s);
         assert_eq!(e.points.len(), 3);
         assert_eq!(e.points[1], Point { x: 0.5, y: 1.2, ex: 0.05, ey: 0.2 });
         assert_eq!(e.points[2], Point { x: 1.5, y: 10.0, ex: 0.05, ey: 0.0 });
@@ -496,8 +532,8 @@ mod tests {
     #[test]
     fn live_values_follow_the_sheet() {
         let mut sh = sheet(&[&["1", "2"], &["2", "=A2*10"]]);
-        let s = Series { name: String::new(), x_col: 0, y_col: 1, ex: ErrSpec::None, ey: ErrSpec::None, style: Style::Lines, fit: false };
-        let sp = spec(0, 1, s.clone());
+        let s = ser(0, 1, ErrSpec::None, ErrSpec::None, Style::Lines, 0, 1);
+        let sp = spec(s.clone());
         assert_eq!(extract(&sh, &sp, &s).points[1].y, 20.0);
         sh.set(CellRef::new(1, 0), "3");
         assert_eq!(extract(&sh, &sp, &s).points[1].y, 30.0);
@@ -520,6 +556,29 @@ mod tests {
         assert_eq!(tick_label(-0.25, 0.05), "-0.25");
         assert_eq!(tick_label(1500.0, 500.0), "1500");
         assert_eq!(nice_step(100.0, 5), 20.0);
+    }
+
+    #[test]
+    fn fixed_limits() {
+        let auto = make_axis(0.0, 19.6, 6);
+        assert_eq!(axis_for(0.0, 19.6, None, None, false, 6), auto);
+        // both fixed: exactly those limits, no margin
+        let a = axis_for(0.0, 19.6, Some(0.0), Some(25.0), false, 6);
+        assert_eq!((a.min, a.max), (0.0, 25.0));
+        assert_eq!(a.ticks, vec![0.0, 5.0, 10.0, 15.0, 20.0, 25.0]);
+        // one fixed: the other end stays automatic
+        let a = axis_for(0.0, 19.6, Some(0.0), None, false, 6);
+        assert_eq!((a.min, a.max), (0.0, auto.max));
+        // nonsense falls back to automatic
+        assert_eq!(axis_for(0.0, 19.6, Some(30.0), Some(10.0), false, 6), auto);
+        assert_eq!(axis_for(1.0, 100.0, Some(0.0), None, true, 6), make_log_axis(1.0, 100.0, 6));
+        let a = axis_for(1.0, 100.0, Some(1.0), Some(1000.0), true, 6);
+        assert_eq!(a.ticks, vec![1.0, 10.0, 100.0, 1000.0]);
+        // free marks fill gaps left by removed data sets
+        let mut sp = spec(ser(0, 1, ErrSpec::None, ErrSpec::None, Style::Points, 0, 1));
+        assert_eq!(sp.free_mark(), 1);
+        sp.series[0].mark = 2;
+        assert_eq!(sp.free_mark(), 0);
     }
 
     #[test]
@@ -605,8 +664,8 @@ mod tests {
     #[test]
     fn log_extraction() {
         let sh = sheet(&[&["0", "1"], &["1", "-2"], &["2", "4"], &["3", "8"], &["x", "1"]]);
-        let s = Series { name: String::new(), x_col: 0, y_col: 1, ex: ErrSpec::None, ey: ErrSpec::Const(5.0), style: Style::LinesPoints, fit: false };
-        let mut sp = spec(0, 4, s.clone());
+        let s = ser(0, 1, ErrSpec::None, ErrSpec::Const(5.0), Style::LinesPoints, 0, 4);
+        let mut sp = spec(s.clone());
         sp.x_log = true;
         sp.y_log = true;
         let e = extract(&sh, &sp, &s);

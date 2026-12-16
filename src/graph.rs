@@ -9,12 +9,14 @@ use crate::sheet::Sheet;
 use crate::{St, Ui};
 use fltk::{
     app,
+    browser::HoldBrowser,
     button::{Button, CheckButton},
     dialog, draw,
     draw::LineStyle,
     enums::{Align, CallbackTrigger, Color, Font, FrameType},
     frame::Frame,
     group::Flex,
+    image::RgbImage,
     input::Input,
     menu::Choice,
     prelude::*,
@@ -27,52 +29,12 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 /// Okabe–Ito colour-blind-safe palette; shapes differ too, for B&W printing.
 const COLORS: [u32; MAX_SERIES] = [0x0072b2, 0xd55e00, 0x009e73, 0xe69f00, 0xcc79a7];
 
-/// An open graph window. Kept in `Ui::graphs` so edits to the sheet redraw it
-/// and a language change relabels its buttons.
-#[derive(Clone)]
-pub struct GraphWin {
-    pub win: Window,
-    pub view: Frame,
-    pub spec: Rc<RefCell<PlotSpec>>,
-    pub buttons: [Button; 3], // edit, save image, print
-    pub number: usize,
-}
-
-impl GraphWin {
-    pub fn relabel(&mut self, lang: Lang) {
-        let t = lang.t();
-        self.buttons[0].set_label(t.g_edit_btn);
-        self.buttons[1].set_label(t.g_save_img);
-        self.buttons[2].set_label(t.g_print);
-        let spec = self.spec.borrow();
-        let title = if spec.title.trim().is_empty() {
-            t.g_window.replace("{}", &self.number.to_string())
-        } else {
-            spec.title.clone()
-        };
-        self.win.set_label(&format!("{} — carcará", title));
-    }
-}
-
-// ================================================================ dialog
+// ================================================================ dialogs
 
 /// Escape text for an FLTK menu/choice label ('/' makes submenus, '&' shortcuts).
 /// `add_choice` also splits on '|'.
 pub(crate) fn menu_label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('/', "\\/").replace('&', "&&").replace('|', "¦")
-}
-
-struct SeriesRow {
-    on: CheckButton,
-    name: Input,
-    x: Choice,
-    y: Choice,
-    ex: Choice,
-    ex_val: Input,
-    ey: Choice,
-    ey_val: Input,
-    style: Choice,
-    fit: CheckButton,
 }
 
 pub(crate) fn fit_problem_text(p: FitProblem, t: &Texts) -> &'static str {
@@ -100,7 +62,26 @@ pub(crate) fn choice_to_err(idx: i32, val: &str) -> Result<ErrSpec, ()> {
     }
 }
 
-/// Initial spec for a new graph, guessed from the selection (columns a..=b).
+/// Rows holding numbers in the selection's rows (if several rows are
+/// selected) or anywhere in the sheet, for the given columns.
+fn rows_for(sheet: &Sheet, cols: &[usize], a: CellRef, b: CellRef) -> (usize, usize) {
+    if b.row > a.row {
+        let mut sub = None;
+        for r in a.row..=b.row {
+            if cols.iter().any(|&c| matches!(sheet.get(CellRef::new(r, c)), crate::formula::Value::Number(_))) {
+                sub = Some(match sub {
+                    None => (r, r),
+                    Some((f, _)) => (f, r),
+                });
+            }
+        }
+        sub.unwrap_or((a.row, b.row))
+    } else {
+        plot::numeric_rows(sheet, cols).unwrap_or((1, 1))
+    }
+}
+
+/// Initial graph for "New graph", guessed from the selection (columns a..=b).
 ///   2 columns: X, Y          3 columns: X, Y, σY
 ///   4 columns: X, σX, Y, σY  5 or more: X, then one data set per column
 /// With a single column selected, the first two numeric columns are used.
@@ -109,7 +90,18 @@ pub fn guess_spec(sheet: &Sheet, a: CellRef, b: CellRef, lang: Lang) -> PlotSpec
     let (_, ncols) = sheet.extent();
     let width = b.col - a.col + 1;
     let mut series: Vec<Series> = Vec::new();
-    let s = |x, y, ex, ey| Series { name: String::new(), x_col: x, y_col: y, ex, ey, style: Style::Points, fit: false };
+    let s = |x, y, ex, ey| Series {
+        name: String::new(),
+        x_col: x,
+        y_col: y,
+        ex,
+        ey,
+        style: Style::Points,
+        fit: false,
+        row_from: 0,
+        row_to: 0,
+        mark: 0,
+    };
     match width {
         2 => series.push(s(a.col, a.col + 1, ErrSpec::None, ErrSpec::None)),
         3 => series.push(s(a.col, a.col + 1, ErrSpec::None, ErrSpec::Column(a.col + 2))),
@@ -128,101 +120,37 @@ pub fn guess_spec(sheet: &Sheet, a: CellRef, b: CellRef, lang: Lang) -> PlotSpec
     }
     let mut cols: Vec<usize> = series.iter().flat_map(|s| [s.x_col, s.y_col]).collect();
     cols.dedup();
-    // rows: inside the selection if several rows are selected, else all data
-    let (from, to) = if b.row > a.row {
-        let mut sub = None;
-        for r in a.row..=b.row {
-            if cols.iter().any(|&c| matches!(sheet.get(CellRef::new(r, c)), crate::formula::Value::Number(_))) {
-                sub = Some(match sub {
-                    None => (r, r),
-                    Some((f, _)) => (f, r),
-                });
-            }
-        }
-        sub.unwrap_or((a.row, b.row))
-    } else {
-        plot::numeric_rows(sheet, &cols).unwrap_or((1, 1))
-    };
+    let (from, to) = rows_for(sheet, &cols, a, b);
     for (i, s) in series.iter_mut().enumerate() {
+        s.row_from = from;
+        s.row_to = to;
+        s.mark = i;
         s.name = plot::header(sheet, s.y_col, from).unwrap_or_else(|| format!("{} {}", t.g_series, i + 1));
     }
-    let x_label = plot::header(sheet, series[0].x_col, from).unwrap_or_default();
-    let y_label = if series.len() == 1 { plot::header(sheet, series[0].y_col, from).unwrap_or_default() } else { String::new() };
-    PlotSpec { series, row_from: from, row_to: to, title: String::new(), x_label, y_label, x_log: false, y_log: false }
+    let mut spec = PlotSpec { series, ..Default::default() };
+    labels_from_headers(sheet, &mut spec);
+    spec
 }
 
-/// Show the graph dialog. Returns the chosen spec, or None if cancelled.
-pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
-    let (lang, col_names, ncols, headers) = {
-        let s = st.borrow();
-        let (rows, ncols) = s.sheet.extent();
-        let _ = rows;
-        let ncols = ncols.max(initial.series.iter().map(|s| s.x_col.max(s.y_col) + 1).max().unwrap_or(1)).max(2);
-        let first = initial.row_from;
-        let names: Vec<String> = (0..ncols)
-            .map(|c| match plot::header(&s.sheet, c, first) {
-                Some(h) => menu_label(&format!("{} — {}", col_name(c), h)),
-                None => col_name(c),
-            })
-            .collect();
-        let headers: Vec<Option<String>> = (0..ncols).map(|c| plot::header(&s.sheet, c, first)).collect();
-        (s.lang, names, ncols, headers)
-    };
-    let t = lang.t();
-
-    const W: i32 = 960;
-    const RH: i32 = 30;
-    let h = 36 + RH * MAX_SERIES as i32 + 12 + 38 + 3 * 32 + 8 + 48 + 46;
-    let mut win = Window::default().with_size(W, h).with_label(if editing { t.g_edit } else { t.g_new });
-    win.set_border(true);
-
-    // column layout of the series table: (x, width)
-    let cx = [(10, 24), (38, 124), (166, 125), (295, 125), (424, 102), (530, 56), (592, 102), (698, 56), (760, 130), (898, 56)];
-    let heads = ["", t.g_name, t.g_x, t.g_y, t.g_ex, "", t.g_ey, "", t.g_style, t.g_fit];
-    for (i, hd) in heads.iter().enumerate() {
-        if !hd.is_empty() {
-            let mut f = Frame::new(cx[i].0, 12, cx[i].1, 20, None);
-            f.set_label(hd);
-            f.set_align(Align::Left | Align::Inside);
-            f.set_label_color(Color::from_hex(0x555555));
-            if i == 9 {
-                f.set_tooltip(t.g_fit_tip);
-            }
-        }
+/// Fill empty axis labels from the column headers of the data: X from the
+/// first data set's X column, Y only when there is a single data set.
+pub fn labels_from_headers(sheet: &Sheet, spec: &mut PlotSpec) {
+    let Some(s) = spec.series.first() else { return };
+    if spec.x_label.trim().is_empty() {
+        spec.x_label = plot::header(sheet, s.x_col, s.row_from).unwrap_or_default();
     }
-
-    let mut rows: Vec<SeriesRow> = Vec::new();
-    for i in 0..MAX_SERIES {
-        let y = 36 + i as i32 * RH;
-        let on = CheckButton::new(cx[0].0, y, cx[0].1, 24, None);
-        let name = Input::new(cx[1].0, y, cx[1].1, 26, None);
-        let mut x = Choice::new(cx[2].0, y, cx[2].1, 26, None);
-        let mut yc = Choice::new(cx[3].0, y, cx[3].1, 26, None);
-        let mut ex = Choice::new(cx[4].0, y, cx[4].1, 26, None);
-        let ex_val = Input::new(cx[5].0, y, cx[5].1, 26, None);
-        let mut ey = Choice::new(cx[6].0, y, cx[6].1, 26, None);
-        let ey_val = Input::new(cx[7].0, y, cx[7].1, 26, None);
-        let mut style = Choice::new(cx[8].0, y, cx[8].1, 26, None);
-        let mut fit = CheckButton::new(cx[9].0 + 14, y, 24, 24, None);
-        fit.set_tooltip(t.g_fit_tip);
-        for st_name in t.g_styles {
-            style.add_choice(&menu_label(st_name));
-        }
-        for c in &col_names {
-            x.add_choice(c);
-            yc.add_choice(c);
-        }
-        for e in [&mut ex, &mut ey] {
-            e.add_choice(&menu_label(t.g_none));
-            e.add_choice(&menu_label(t.g_const));
-            for c in &col_names {
-                e.add_choice(c);
-            }
-        }
-        rows.push(SeriesRow { on, name, x, y: yc, ex, ex_val, ey, ey_val, style, fit });
+    if spec.y_label.trim().is_empty() && spec.series.len() == 1 {
+        spec.y_label = plot::header(sheet, s.y_col, s.row_from).unwrap_or_default();
     }
-    // fill from the initial spec; unused rows suggest columns not used yet
-    let used: Vec<usize> = initial
+}
+
+/// A new data set to offer for `spec`: the same X as the first data set and
+/// the first numeric column not used yet as Y.
+pub fn suggest_series(sheet: &Sheet, spec: &PlotSpec, lang: Lang) -> Series {
+    let (_, ncols) = sheet.extent();
+    let numeric: Vec<usize> = (0..ncols).filter(|&c| plot::numeric_rows(sheet, &[c]).is_some()).collect();
+    let x = spec.series.first().map(|s| s.x_col).or(numeric.first().copied()).unwrap_or(0);
+    let used: Vec<usize> = spec
         .series
         .iter()
         .flat_map(|s| {
@@ -234,244 +162,408 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
             }
             v
         })
+        .chain([x])
         .collect();
-    let mut spare = (0..ncols).filter(|c| !used.contains(c)).chain(std::iter::repeat(initial.series[0].y_col));
-    for (i, r) in rows.iter_mut().enumerate() {
-        match initial.series.get(i) {
-            Some(s) => {
-                r.on.set_checked(true);
-                r.name.set_value(&s.name);
-                r.x.set_value(s.x_col as i32);
-                r.y.set_value(s.y_col as i32);
-                let (ei, ev) = err_to_choice(s.ex);
-                r.ex.set_value(ei);
-                r.ex_val.set_value(&ev);
-                let (ei, ev) = err_to_choice(s.ey);
-                r.ey.set_value(ei);
-                r.ey_val.set_value(&ev);
-                r.style.set_value(Style::ALL.iter().position(|x| *x == s.style).unwrap_or(0) as i32);
-                r.fit.set_checked(s.fit);
-            }
-            None => {
-                r.on.set_checked(false);
-                r.name.set_value(&format!("{} {}", t.g_series, i + 1));
-                let x0 = initial.series[0].x_col;
-                r.x.set_value(x0 as i32);
-                r.y.set_value(spare.next().unwrap_or(0) as i32);
-                r.ex.set_value(0);
-                r.ey.set_value(0);
-                r.style.set_value(0);
-                r.fit.set_checked(false);
-            }
-        }
+    let y = numeric.iter().copied().find(|c| !used.contains(c)).unwrap_or(x + 1);
+    let (from, to) = plot::numeric_rows(sheet, &[x, y]).unwrap_or((1, 1));
+    let name = plot::header(sheet, y, from).unwrap_or_else(|| format!("{} {}", lang.t().g_series, spec.series.len() + 1));
+    Series {
+        name,
+        x_col: x,
+        y_col: y,
+        ex: ErrSpec::None,
+        ey: ErrSpec::None,
+        style: Style::Points,
+        fit: false,
+        row_from: from,
+        row_to: to,
+        mark: spec.free_mark(),
     }
+}
 
-    let y0 = 36 + MAX_SERIES as i32 * RH + 12;
-    let mut lf = Frame::new(10, y0, 90, 26, None);
-    lf.set_label(t.g_rows_from);
-    lf.set_align(Align::Left | Align::Inside);
-    let mut from = Input::new(104, y0, 60, 26, None);
-    from.set_value(&(initial.row_from + 1).to_string());
-    let mut lt = Frame::new(170, y0, 36, 26, None);
-    lt.set_label(t.g_rows_to);
-    let mut to = Input::new(210, y0, 60, 26, None);
-    to.set_value(&(initial.row_to + 1).to_string());
-    let mut xlog = CheckButton::new(340, y0, 220, 26, None);
-    xlog.set_label(t.g_xlog);
-    xlog.set_checked(initial.x_log);
-    let mut ylog = CheckButton::new(570, y0, 220, 26, None);
-    ylog.set_label(t.g_ylog);
-    ylog.set_checked(initial.y_log);
+fn rows_list(v: &[usize]) -> String {
+    let list: Vec<String> = v.iter().take(8).map(|r| (r + 1).to_string()).collect();
+    list.join(", ") + if v.len() > 8 { ", …" } else { "" }
+}
 
-    let mut labels = Vec::new();
-    for (i, (lbl, val)) in [(t.g_title, &initial.title), (t.g_xlabel, &initial.x_label), (t.g_ylabel, &initial.y_label)]
-        .into_iter()
-        .enumerate()
-    {
-        let y = y0 + 38 + i as i32 * 32;
-        let mut f = Frame::new(10, y, 90, 26, None);
-        f.set_label(lbl);
-        f.set_align(Align::Left | Align::Inside);
-        let mut inp = Input::new(104, y, W - 114, 26, None);
-        inp.set_value(val);
-        labels.push(inp);
-    }
-
-    let mut summary = Frame::new(10, h - 90, W - 20, 44, None);
-    summary.set_align(Align::Left | Align::Inside | Align::Wrap);
-    summary.set_frame(FrameType::FlatBox);
-    let mut cancel = Button::new(W - 330, h - 38, 110, 30, None);
-    cancel.set_label(t.cancel);
-    let mut ok = Button::new(W - 210, h - 38, 200, 30, None);
-    ok.set_label(t.g_ok);
-    win.end();
+/// Run a modal window until it is hidden.
+fn run_modal(win: &mut Window) {
     win.make_modal(true);
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+}
 
-    // --- read the widgets back into a spec
-    let rows = Rc::new(rows);
+fn label(x: i32, y: i32, w: i32, text: &str) -> Frame {
+    let mut f = Frame::new(x, y, w, 26, None);
+    f.set_label(text);
+    f.set_align(Align::Left | Align::Inside);
+    f
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SeriesMode {
+    /// First data set of a new graph ("Fazer o gráfico").
+    New,
+    Add,
+    Edit,
+}
+
+/// Dialog for one data set. `spec` gives the graph's other settings (log
+/// axes) for the live summary. Returns the edited data set, or None.
+pub fn series_dialog(st: &St, spec: &PlotSpec, initial: &Series, mode: SeriesMode) -> Option<Series> {
+    let (lang, col_names, headers) = {
+        let s = st.borrow();
+        let (_, ncols) = s.sheet.extent();
+        let used_max = [initial.x_col, initial.y_col]
+            .into_iter()
+            .chain([initial.ex, initial.ey].into_iter().filter_map(|e| if let ErrSpec::Column(c) = e { Some(c) } else { None }))
+            .max()
+            .unwrap_or(0);
+        let ncols = ncols.max(used_max + 1).max(2);
+        let headers: Vec<Option<String>> = (0..ncols).map(|c| plot::header(&s.sheet, c, initial.row_from)).collect();
+        let names: Vec<String> = (0..ncols)
+            .map(|c| match &headers[c] {
+                Some(h) => menu_label(&format!("{} — {}", col_name(c), h)),
+                None => col_name(c),
+            })
+            .collect();
+        (s.lang, names, headers)
+    };
+    let t = lang.t();
+    const W: i32 = 560;
+    const FX: i32 = 124; // fields start here
+    let h = 404;
+    let title = match mode {
+        SeriesMode::New => t.g_new,
+        SeriesMode::Add => t.g_add_series,
+        SeriesMode::Edit => t.g_edit_series,
+    };
+    let mut win = Window::default().with_size(W, h).with_label(title);
+
+    let row = |i: i32| 12 + 34 * i;
+    label(10, row(0), 110, t.g_name);
+    let mut name = Input::new(FX, row(0), W - FX - 10, 26, None);
+    name.set_value(&initial.name);
+    label(10, row(1), 110, t.g_x);
+    let mut xc = Choice::new(FX, row(1), 320, 26, None);
+    label(10, row(2), 110, t.g_y);
+    let mut yc = Choice::new(FX, row(2), 320, 26, None);
+    for c in &col_names {
+        xc.add_choice(c);
+        yc.add_choice(c);
+    }
+    xc.set_value(initial.x_col as i32);
+    yc.set_value(initial.y_col as i32);
+    let err_row = |i: i32, text: &str, e: ErrSpec| {
+        label(10, row(i), 110, text);
+        let mut c = Choice::new(FX, row(i), 220, 26, None);
+        c.add_choice(&menu_label(t.g_none));
+        c.add_choice(&menu_label(t.g_const));
+        for n in &col_names {
+            c.add_choice(n);
+        }
+        let mut v = Input::new(FX + 228, row(i), 90, 26, None);
+        let (ci, cv) = err_to_choice(e);
+        c.set_value(ci);
+        v.set_value(&cv);
+        (c, v)
+    };
+    let (mut exc, mut exv) = err_row(3, t.g_ex, initial.ex);
+    let (mut eyc, mut eyv) = err_row(4, t.g_ey, initial.ey);
+    label(10, row(5), 110, t.g_rows_from);
+    let mut from = Input::new(FX, row(5), 70, 26, None);
+    from.set_value(&(initial.row_from + 1).to_string());
+    let mut lt = Frame::new(FX + 74, row(5), 40, 26, None);
+    lt.set_label(t.g_rows_to);
+    let mut to = Input::new(FX + 118, row(5), 70, 26, None);
+    to.set_value(&(initial.row_to + 1).to_string());
+    label(10, row(6), 110, t.g_style);
+    let mut style = Choice::new(FX, row(6), 220, 26, None);
+    for n in t.g_styles {
+        style.add_choice(&menu_label(n));
+    }
+    style.set_value(Style::ALL.iter().position(|x| *x == initial.style).unwrap_or(0) as i32);
+    let mut fit = CheckButton::new(FX, row(7), W - FX - 10, 26, None);
+    fit.set_label(t.g_fit_tip);
+    fit.set_checked(initial.fit);
+    let mut summary = Frame::new(10, row(8) + 8, W - 20, 64, None);
+    summary.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
+    summary.set_frame(FrameType::FlatBox);
+    let mut cancel = Button::new(W - 330, h - 40, 110, 30, None);
+    cancel.set_label(t.cancel);
+    let mut ok = Button::new(W - 210, h - 40, 200, 30, None);
+    ok.set_label(match mode {
+        SeriesMode::New => t.g_ok,
+        SeriesMode::Add => t.g_add,
+        SeriesMode::Edit => t.g_ok_btn,
+    });
+    win.end();
+
+    let mark = initial.mark;
     let read = {
-        let rows = rows.clone();
-        let (from, to, labels) = (from.clone(), to.clone(), labels.clone());
-        let (xlog, ylog) = (xlog.clone(), ylog.clone());
-        move || -> Result<PlotSpec, &'static str> {
+        let (name, xc, yc, exc, exv, eyc, eyv) = (name.clone(), xc.clone(), yc.clone(), exc.clone(), exv.clone(), eyc.clone(), eyv.clone());
+        let (from, to, style, fit) = (from.clone(), to.clone(), style.clone(), fit.clone());
+        move || -> Result<Series, &'static str> {
             let f: usize = from.value().trim().parse().map_err(|_| t.g_bad_rows)?;
             let l: usize = to.value().trim().parse().map_err(|_| t.g_bad_rows)?;
             if f == 0 || l < f {
                 return Err(t.g_bad_rows);
             }
-            let mut series = Vec::new();
-            for r in rows.iter() {
-                if !r.on.is_checked() {
-                    continue;
-                }
-                let ex = choice_to_err(r.ex.value(), &r.ex_val.value()).map_err(|_| t.g_bad_const)?;
-                let ey = choice_to_err(r.ey.value(), &r.ey_val.value()).map_err(|_| t.g_bad_const)?;
-                series.push(Series {
-                    name: r.name.value(),
-                    x_col: r.x.value().max(0) as usize,
-                    y_col: r.y.value().max(0) as usize,
-                    ex,
-                    ey,
-                    style: Style::ALL[(r.style.value().max(0) as usize).min(2)],
-                    fit: r.fit.is_checked(),
-                });
-            }
-            if series.is_empty() {
-                return Err(t.g_no_series);
-            }
-            Ok(PlotSpec {
-                series,
+            Ok(Series {
+                name: name.value(),
+                x_col: xc.value().max(0) as usize,
+                y_col: yc.value().max(0) as usize,
+                ex: choice_to_err(exc.value(), &exv.value()).map_err(|_| t.g_bad_const)?,
+                ey: choice_to_err(eyc.value(), &eyv.value()).map_err(|_| t.g_bad_const)?,
+                style: Style::ALL[(style.value().max(0) as usize).min(2)],
+                fit: fit.is_checked(),
                 row_from: f - 1,
                 row_to: l - 1,
-                title: labels[0].value(),
-                x_label: labels[1].value(),
-                y_label: labels[2].value(),
-                x_log: xlog.is_checked(),
-                y_log: ylog.is_checked(),
+                mark,
             })
         }
     };
     let read = Rc::new(read);
+    // points of the data set as it stands in the dialog
+    let count = {
+        let (st, read) = (st.clone(), read.clone());
+        let ctx = PlotSpec { series: Vec::new(), ..spec.clone() };
+        move || -> Result<(Series, plot::Extracted), &'static str> {
+            let s = read()?;
+            let e = plot::extract(&st.borrow().sheet, &ctx, &s);
+            Ok((s, e))
+        }
+    };
+    let count = Rc::new(count);
 
-    // --- live summary + enabling widgets
     let update = {
-        let rows = rows.clone();
-        let read = read.clone();
-        let st = st.clone();
-        let summary = summary.clone();
+        let count = count.clone();
+        let (summary, exc, exv, eyc, eyv, ok) = (summary.clone(), exc.clone(), exv.clone(), eyc.clone(), eyv.clone(), ok.clone());
         move || {
-            let mut summary = summary.clone();
-            for r in rows.iter() {
-                let on = r.on.is_checked();
-                for w in [r.name.as_base_widget(), r.x.as_base_widget(), r.y.as_base_widget(), r.ex.as_base_widget(), r.ey.as_base_widget(), r.style.as_base_widget(), r.fit.as_base_widget()] {
-                    let mut w = w;
-                    if on { w.activate() } else { w.deactivate() }
-                }
-                let mut ev = r.ex_val.clone();
-                if on && r.ex.value() == 1 { ev.activate() } else { ev.deactivate() }
-                let mut ev = r.ey_val.clone();
-                if on && r.ey.value() == 1 { ev.activate() } else { ev.deactivate() }
-            }
-            let (msg, warn) = match read() {
-                Err(e) => (e.to_string(), true),
-                Ok(spec) => {
-                    let s = st.borrow();
-                    let mut parts = Vec::new();
-                    let mut total = 0;
-                    let mut any_skipped = false;
-                    for (i, se) in spec.series.iter().enumerate() {
-                        let e = plot::extract(&s.sheet, &spec, se);
-                        total += e.points.len();
-                        let mut p = format!("{}: {}", se.name, t.g_points.replace("{}", &e.points.len().to_string()));
-                        let rows_list = |v: &[usize]| {
-                            let list: Vec<String> = v.iter().take(8).map(|r| (r + 1).to_string()).collect();
-                            list.join(", ") + if v.len() > 8 { ", …" } else { "" }
-                        };
-                        if !e.skipped.is_empty() {
-                            any_skipped = true;
-                            p += &format!(" — {}", t.g_skipped.replace("{}", &rows_list(&e.skipped)));
-                        }
-                        if !e.nonpositive.is_empty() {
-                            any_skipped = true;
-                            p += &format!(" — {}", t.g_nonpos.replace("{}", &rows_list(&e.nonpositive)));
-                        }
-                        if se.fit && !e.points.is_empty() {
-                            if let Err(fp) = plot::fit_series(&e.points, se.ey) {
-                                any_skipped = true;
-                                p += &format!(" — {}", t.g_fit_fail.replace("{}", fit_problem_text(fp, t)));
+            let (mut summary, mut exv, mut eyv, mut ok) = (summary.clone(), exv.clone(), eyv.clone(), ok.clone());
+            if exc.value() == 1 { exv.activate() } else { exv.deactivate() }
+            if eyc.value() == 1 { eyv.activate() } else { eyv.deactivate() }
+            let (msg, warn, can) = match count() {
+                Err(e) => (e.to_string(), true, false),
+                Ok((_, e)) if e.points.is_empty() => (t.g_no_points.to_string(), true, false),
+                Ok((s, e)) => {
+                    let mut msg = t.g_points.replace("{}", &e.points.len().to_string());
+                    let mut warn = false;
+                    if !e.skipped.is_empty() {
+                        warn = true;
+                        msg += &format!("\n{}", t.g_skipped.replace("{}", &rows_list(&e.skipped)));
+                    }
+                    if !e.nonpositive.is_empty() {
+                        warn = true;
+                        msg += &format!("\n{}", t.g_nonpos.replace("{}", &rows_list(&e.nonpositive)));
+                    }
+                    if s.fit {
+                        match plot::fit_series(&e.points, s.ey) {
+                            Ok(f) => msg += &format!("\na = {}   b = {}", plot::value_pm(f.a, f.sa), plot::value_pm(f.b, f.sb)),
+                            Err(fp) => {
+                                warn = true;
+                                msg += &format!("\n{}", t.g_fit_fail.replace("{}", fit_problem_text(fp, t)));
                             }
                         }
-                        let _ = i;
-                        parts.push(p);
                     }
-                    if total == 0 { (t.g_no_points.to_string(), true) } else { (parts.join("\n"), any_skipped) }
+                    (msg, warn, true)
                 }
             };
             summary.set_label(&msg);
             summary.set_color(if warn { Color::from_hex(0xfdf3d0) } else { Color::from_hex(0xe8f3e8) });
             summary.redraw();
+            if can { ok.activate() } else { ok.deactivate() }
         }
     };
     let update = Rc::new(update);
-    update();
-    // a data set's name follows its Y column's header until the user types one
+
+    // the name follows the Y column's header until the user types one, and
+    // the rows follow the numbers in the X and Y columns until edited
+    let default_name = initial.name.clone();
     let headers = Rc::new(headers);
-    for (i, r) in rows.iter().enumerate() {
-        let default_name = format!("{} {}", t.g_series, i + 1);
-        let auto = {
-            let headers = headers.clone();
-            let (yc, name) = (r.y.clone(), r.name.clone());
-            move |force: bool| {
-                let mut name = name.clone();
-                let cur = name.value();
-                let is_auto = cur.trim().is_empty() || cur == default_name || headers.iter().flatten().any(|h| *h == cur);
-                if force || is_auto {
-                    if let Some(Some(h)) = headers.get(yc.value().max(0) as usize) {
-                        name.set_value(h);
-                    }
+    let auto_rows = Rc::new(RefCell::new((from.value(), to.value())));
+    let follow = {
+        let (st, headers) = (st.clone(), headers.clone());
+        let (xc, yc, name, from, to) = (xc.clone(), yc.clone(), name.clone(), from.clone(), to.clone());
+        let auto_rows = auto_rows.clone();
+        move || {
+            let (mut name, mut from, mut to) = (name.clone(), from.clone(), to.clone());
+            let cur = name.value();
+            if cur.trim().is_empty() || cur == default_name || headers.iter().flatten().any(|h| *h == cur) {
+                if let Some(Some(h)) = headers.get(yc.value().max(0) as usize) {
+                    name.set_value(h);
                 }
             }
-        };
-        let auto = Rc::new(auto);
-        {
-            let (u, a) = (update.clone(), auto.clone());
-            r.fit.clone().set_callback({
-                let u = update.clone();
-                move |_| u()
-            });
-            r.on.clone().set_callback(move |_| {
-                a(false);
-                u()
-            });
+            let mut ar = auto_rows.borrow_mut();
+            if from.value() == ar.0 && to.value() == ar.1 {
+                let cols = [xc.value().max(0) as usize, yc.value().max(0) as usize];
+                if let Some((f, l)) = plot::numeric_rows(&st.borrow().sheet, &cols) {
+                    *ar = ((f + 1).to_string(), (l + 1).to_string());
+                    from.set_value(&ar.0);
+                    to.set_value(&ar.1);
+                }
+            }
         }
-        {
-            let (u, a) = (update.clone(), auto.clone());
-            r.y.clone().set_callback(move |_| {
-                a(false);
-                u()
-            });
-        }
+    };
+    let follow = Rc::new(follow);
+    for c in [&mut xc, &mut yc] {
+        let (u, f) = (update.clone(), follow.clone());
+        c.set_callback(move |_| {
+            f();
+            u()
+        });
     }
-    for r in rows.iter() {
-        for mut c in [r.x.clone(), r.ex.clone(), r.ey.clone(), r.style.clone()] {
-            let u = update.clone();
-            c.set_callback(move |_| u());
-        }
-        for mut i in [r.name.clone(), r.ex_val.clone(), r.ey_val.clone()] {
-            let u = update.clone();
-            i.set_trigger(CallbackTrigger::Changed);
-            i.set_callback(move |_| u());
-        }
+    for c in [&mut exc, &mut eyc, &mut style] {
+        let u = update.clone();
+        c.set_callback(move |_| u());
     }
-    for mut i in [from.clone(), to.clone()] {
+    {
+        let u = update.clone();
+        fit.set_callback(move |_| u());
+    }
+    for i in [&mut name, &mut exv, &mut eyv, &mut from, &mut to] {
         let u = update.clone();
         i.set_trigger(CallbackTrigger::Changed);
         i.set_callback(move |_| u());
     }
-    for mut c in [xlog.clone(), ylog.clone()] {
+    update();
+
+    let result: Rc<RefCell<Option<Series>>> = Rc::new(RefCell::new(None));
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    {
+        let (mut w, result, count) = (win.clone(), result.clone(), count.clone());
+        ok.set_callback(move |_| {
+            if let Ok((s, e)) = count() {
+                if !e.points.is_empty() {
+                    *result.borrow_mut() = Some(s);
+                    w.hide();
+                }
+            }
+        });
+    }
+    run_modal(&mut win);
+    let r = result.borrow_mut().take();
+    r
+}
+
+/// Dialog for the whole graph: title, axis labels, axis limits and log
+/// scales. Returns the spec with those changed (data sets untouched).
+pub fn props_dialog(lang: Lang, initial: &PlotSpec) -> Option<PlotSpec> {
+    let t = lang.t();
+    const W: i32 = 560;
+    const FX: i32 = 124;
+    let h = 304;
+    let mut win = Window::default().with_size(W, h).with_label(t.g_props);
+    let row = |i: i32| 12 + 34 * i;
+    let mut texts = Vec::new();
+    for (i, (l, v)) in [(t.g_title, &initial.title), (t.g_xlabel, &initial.x_label), (t.g_ylabel, &initial.y_label)].into_iter().enumerate() {
+        label(10, row(i as i32), 110, l);
+        let mut inp = Input::new(FX, row(i as i32), W - FX - 10, 26, None);
+        inp.set_value(v);
+        texts.push(inp);
+    }
+    let lim = |v: Option<f64>| v.map(crate::formula::format_number).unwrap_or_default();
+    let axis_row = |i: i32, name: &str, min: Option<f64>, max: Option<f64>, log: bool| {
+        let y = row(i) + 10;
+        label(10, y, 110, name);
+        let mut f = Frame::new(FX, y, 36, 26, None);
+        f.set_label(t.g_min);
+        let mut a = Input::new(FX + 38, y, 90, 26, None);
+        a.set_value(&lim(min));
+        let mut f = Frame::new(FX + 134, y, 36, 26, None);
+        f.set_label(t.g_max);
+        let mut b = Input::new(FX + 172, y, 90, 26, None);
+        b.set_value(&lim(max));
+        let mut c = CheckButton::new(FX + 280, y, 150, 26, None);
+        c.set_label(t.g_log);
+        c.set_checked(log);
+        (a, b, c)
+    };
+    let (mut xa, mut xb, mut xl) = axis_row(3, t.g_x, initial.x_min, initial.x_max, initial.x_log);
+    let (mut ya, mut yb, mut yl) = axis_row(4, t.g_y, initial.y_min, initial.y_max, initial.y_log);
+    let mut hint = Frame::new(FX, row(5) + 10, W - FX - 10, 22, None);
+    hint.set_label(t.g_auto_hint);
+    hint.set_align(Align::Left | Align::Inside);
+    hint.set_label_color(Color::from_hex(0x555555));
+    hint.set_label_size(12);
+    let mut msg = Frame::new(10, row(6) + 6, W - 20, 28, None);
+    msg.set_align(Align::Left | Align::Inside);
+    msg.set_frame(FrameType::FlatBox);
+    let mut cancel = Button::new(W - 330, h - 40, 110, 30, None);
+    cancel.set_label(t.cancel);
+    let mut ok = Button::new(W - 210, h - 40, 200, 30, None);
+    ok.set_label(t.g_ok_btn);
+    win.end();
+
+    let read = {
+        let (texts, xa, xb, xl, ya, yb, yl) = (texts.clone(), xa.clone(), xb.clone(), xl.clone(), ya.clone(), yb.clone(), yl.clone());
+        let base = initial.clone();
+        move || -> Result<PlotSpec, String> {
+            let num = |i: &Input| -> Result<Option<f64>, String> {
+                let v = i.value();
+                if v.trim().is_empty() {
+                    return Ok(None);
+                }
+                crate::formula::parse_number(v.trim()).map(Some).ok_or_else(|| t.g_bad_limit.to_string())
+            };
+            let check = |axis: &str, min: Option<f64>, max: Option<f64>, log: bool| -> Result<(), String> {
+                if let (Some(a), Some(b)) = (min, max) {
+                    if a >= b {
+                        return Err(t.g_bad_range.replace("{}", axis));
+                    }
+                }
+                if log && (min.is_some_and(|v| v <= 0.0) || max.is_some_and(|v| v <= 0.0)) {
+                    return Err(t.g_bad_loglim.replace("{}", axis));
+                }
+                Ok(())
+            };
+            let mut s = base.clone();
+            s.title = texts[0].value();
+            s.x_label = texts[1].value();
+            s.y_label = texts[2].value();
+            (s.x_min, s.x_max, s.x_log) = (num(&xa)?, num(&xb)?, xl.is_checked());
+            (s.y_min, s.y_max, s.y_log) = (num(&ya)?, num(&yb)?, yl.is_checked());
+            check(t.g_x, s.x_min, s.x_max, s.x_log)?;
+            check(t.g_y, s.y_min, s.y_max, s.y_log)?;
+            Ok(s)
+        }
+    };
+    let read = Rc::new(read);
+    let update = {
+        let (read, msg, ok) = (read.clone(), msg.clone(), ok.clone());
+        move || {
+            let (mut msg, mut ok) = (msg.clone(), ok.clone());
+            match read() {
+                Ok(_) => {
+                    msg.set_label("");
+                    msg.set_color(win_bg());
+                    ok.activate();
+                }
+                Err(e) => {
+                    msg.set_label(&e);
+                    msg.set_color(Color::from_hex(0xfdf3d0));
+                    ok.deactivate();
+                }
+            }
+            msg.redraw();
+        }
+    };
+    let update = Rc::new(update);
+    for i in [&mut xa, &mut xb, &mut ya, &mut yb] {
+        let u = update.clone();
+        i.set_trigger(CallbackTrigger::Changed);
+        i.set_callback(move |_| u());
+    }
+    for c in [&mut xl, &mut yl] {
         let u = update.clone();
         c.set_callback(move |_| u());
     }
+    update();
 
     let result: Rc<RefCell<Option<PlotSpec>>> = Rc::new(RefCell::new(None));
     {
@@ -479,31 +571,26 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
         cancel.set_callback(move |_| w.hide());
     }
     {
-        let mut w = win.clone();
-        let result = result.clone();
-        let st = st.clone();
+        let (mut w, result) = (win.clone(), result.clone());
         ok.set_callback(move |_| {
-            if let Ok(spec) = read() {
-                let s = st.borrow();
-                let total: usize = spec.series.iter().map(|se| plot::extract(&s.sheet, &spec, se).points.len()).sum();
-                if total > 0 {
-                    *result.borrow_mut() = Some(spec);
-                    w.hide();
-                }
+            if let Ok(s) = read() {
+                *result.borrow_mut() = Some(s);
+                w.hide();
             }
         });
     }
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
+    run_modal(&mut win);
     let r = result.borrow_mut().take();
     r
 }
 
+fn win_bg() -> Color {
+    Color::BackGround
+}
+
 // ================================================================ drawing
 
-/// Line pattern for a data set. With markers the shapes already tell data
+/// Line pattern for a data set (by its mark). With markers the shapes already tell data
 /// sets apart, so lines are solid; with lines only, each data set gets its
 /// own dash pattern so it stays distinguishable in black and white.
 fn line_dash(i: usize, style: Style) -> LineStyle {
@@ -565,16 +652,17 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
     let Some(((x0, x1), (y0, y1))) = plot::data_range(&all, spec.x_log, spec.y_log) else {
         draw::set_font(Font::Helvetica, 14);
         draw::set_draw_color(Color::from_hex(0x777777));
-        draw::draw_text2(lang.t().g_empty, x, y, w, h, Align::Center);
+        let msg = if spec.series.is_empty() { lang.t().g_hint_add } else { lang.t().g_empty };
+        draw::draw_text2(msg, x, y, w, h, Align::Center);
         draw::pop_clip();
         return;
     };
 
     // provisional plot area to choose tick counts, then measure labels
     let tick_font = 12;
-    let axis = |lo, hi, log, n| if log { plot::make_log_axis(lo, hi, n) } else { plot::make_axis(lo, hi, n) };
-    let ax = axis(x0, x1, spec.x_log, ((w - 120) / 90).clamp(2, 10) as usize);
-    let ay = axis(y0, y1, spec.y_log, ((h - 120) / 55).clamp(2, 10) as usize);
+    let ax = plot::axis_for(x0, x1, spec.x_min, spec.x_max, spec.x_log, ((w - 120) / 90).clamp(2, 10) as usize);
+    let ay = plot::axis_for(y0, y1, spec.y_min, spec.y_max, spec.y_log, ((h - 120) / 55).clamp(2, 10) as usize);
+    let color = |i: usize| Color::from_hex(COLORS[spec.series[i].mark % MAX_SERIES]);
     draw::set_font(Font::Helvetica, tick_font);
     let ylab_w = ay.ticks.iter().map(|v| draw::width(&ay.label(*v)) as i32).max().unwrap_or(20);
     let has_ylabel = !spec.y_label.trim().is_empty();
@@ -684,8 +772,8 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
     for (i, pts) in data.iter().enumerate() {
         let style = spec.series[i].style;
         if style.has_lines() && pts.len() > 1 {
-            draw::set_draw_color(Color::from_hex(COLORS[i % MAX_SERIES]));
-            draw::set_line_style(line_dash(i, style), 2);
+            draw::set_draw_color(color(i));
+            draw::set_line_style(line_dash(spec.series[i].mark, style), 2);
             for w in pts.windows(2) {
                 draw::draw_line(fx(w[0].x), fy(w[0].y), fx(w[1].x), fy(w[1].y));
             }
@@ -693,7 +781,7 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
         }
     }
     for (i, segs) in &curves {
-        draw::set_draw_color(Color::from_hex(COLORS[i % MAX_SERIES]));
+        draw::set_draw_color(color(*i));
         draw::set_line_style(LineStyle::Solid, 2);
         for w in segs.iter().flat_map(|c| c.windows(2)) {
             draw::draw_line(w[0].0, w[0].1, w[1].0, w[1].1);
@@ -701,7 +789,7 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
         draw::set_line_style(LineStyle::Solid, 0);
     }
     for (i, pts) in data.iter().enumerate() {
-        let col = Color::from_hex(COLORS[i % MAX_SERIES]);
+        let col = color(i);
         draw::set_draw_color(col);
         draw::set_line_style(LineStyle::Solid, 1);
         for p in pts {
@@ -728,7 +816,7 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
         }
         if spec.series[i].style.has_markers() {
             for p in pts {
-                marker(i, fx(p.x), fy(p.y), col);
+                marker(spec.series[i].mark, fx(p.x), fy(p.y), col);
             }
         }
     }
@@ -749,16 +837,7 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
         draw::draw_rect(lx, ly, lw, lh);
         for (i, s) in spec.series.iter().enumerate() {
             let cy = ly + 14 + 20 * i as i32;
-            let col = Color::from_hex(COLORS[i % MAX_SERIES]);
-            if s.style.has_lines() {
-                draw::set_draw_color(col);
-                draw::set_line_style(line_dash(i, s.style), 2);
-                draw::draw_line(lx + 6, cy, lx + 30, cy);
-                draw::set_line_style(LineStyle::Solid, 0);
-            }
-            if s.style.has_markers() {
-                marker(i, lx + 18, cy, col);
-            }
+            draw_sample(s, lx + 6, cy);
             draw::set_draw_color(Color::Black);
             draw::draw_text2(&s.name, lx + 38, cy - 9, lw - 40, 18, Align::Left);
         }
@@ -799,7 +878,7 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
         for (k, (sample, off, text)) in lines.iter().enumerate() {
             let cy = by + 13 + 18 * k as i32;
             if let Some(i) = sample {
-                draw::set_draw_color(Color::from_hex(COLORS[i % MAX_SERIES]));
+                draw::set_draw_color(color(*i));
                 draw::set_line_style(LineStyle::Solid, 2);
                 draw::draw_line(bx + 6, cy, bx + 30, cy);
                 draw::set_line_style(LineStyle::Solid, 0);
@@ -814,6 +893,136 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
 
 // ================================================================ windows
 
+/// An open graph window. Kept in `Ui::graphs` so edits to the sheet redraw it
+/// and a language change relabels it.
+#[derive(Clone)]
+pub struct GraphWin {
+    pub win: Window,
+    pub view: Frame,
+    pub spec: Rc<RefCell<PlotSpec>>,
+    /// axes and titles, save image, print | add, edit, remove, up, down
+    buttons: [Button; 8],
+    list: HoldBrowser,
+    list_label: Frame,
+    pub number: usize,
+}
+
+impl GraphWin {
+    pub fn relabel(&mut self, lang: Lang) {
+        let t = lang.t();
+        let props = format!("{}...", t.g_props);
+        for (b, l) in self.buttons.iter_mut().zip([props.as_str(), t.g_save_img, t.g_print, t.g_add_btn, t.g_edit_btn, t.g_remove]) {
+            b.set_label(l);
+        }
+        self.buttons[6].set_label("@8->");
+        self.buttons[6].set_tooltip(t.g_up);
+        self.buttons[7].set_label("@2->");
+        self.buttons[7].set_tooltip(t.g_down);
+        self.buttons[3].set_tooltip(&t.g_max_series.replace("{}", &MAX_SERIES.to_string()));
+        self.list_label.set_label(t.g_series_list);
+        let spec = self.spec.borrow();
+        let title = if spec.title.trim().is_empty() {
+            t.g_window.replace("{}", &self.number.to_string())
+        } else {
+            spec.title.clone()
+        };
+        self.win.set_label(&format!("{} — carcará", title));
+    }
+
+    fn selected(&self) -> Option<usize> {
+        let v = self.list.value();
+        if v >= 1 { Some(v as usize - 1) } else { None }
+    }
+
+    /// Rebuild the list of data sets (name with a sample of its line and
+    /// marker), selecting line `select` (0-based) if given.
+    fn refresh_list(&mut self, select: Option<usize>) {
+        let names: Vec<(String, Option<RgbImage>)> = self.spec.borrow().series.iter().map(|s| (s.name.clone(), sample_icon(s))).collect();
+        self.list.clear();
+        for (i, (name, icon)) in names.into_iter().enumerate() {
+            self.list.add(&format!("@.{}", name)); // "@." = no formatting codes in the name
+            self.list.set_icon(i as i32 + 1, icon);
+        }
+        if let Some(i) = select.filter(|&i| i < self.list.size() as usize) {
+            self.list.select(i as i32 + 1);
+        }
+        self.update_buttons();
+    }
+
+    fn update_buttons(&mut self) {
+        let n = self.spec.borrow().series.len();
+        let sel = self.selected();
+        let states = [n < MAX_SERIES, sel.is_some(), sel.is_some(), sel.is_some_and(|i| i > 0), sel.is_some_and(|i| i + 1 < n)];
+        for (b, on) in self.buttons[3..].iter_mut().zip(states) {
+            if on { b.activate() } else { b.deactivate() }
+        }
+    }
+}
+
+/// Sample of a data set's line and marker, as in the legend.
+fn draw_sample(s: &Series, x: i32, cy: i32) {
+    let col = Color::from_hex(COLORS[s.mark % MAX_SERIES]);
+    if s.style.has_lines() {
+        draw::set_draw_color(col);
+        draw::set_line_style(line_dash(s.mark, s.style), 2);
+        draw::draw_line(x, cy, x + 24, cy);
+        draw::set_line_style(LineStyle::Solid, 0);
+    }
+    if s.style.has_markers() {
+        marker(s.mark, x + 12, cy, col);
+    }
+}
+
+fn sample_icon(s: &Series) -> Option<RgbImage> {
+    let (w, h) = (30, 16);
+    let surf = ImageSurface::new(w, h, false);
+    ImageSurface::push_current(&surf);
+    draw::set_draw_color(Color::White);
+    draw::draw_rectf(0, 0, w, h);
+    draw_sample(s, 3, h / 2);
+    let img = surf.image();
+    ImageSurface::pop_current();
+    img
+}
+
+/// Menu "Novo gráfico". With two or more columns selected that hold numbers,
+/// the graph opens straight away with the data sets guessed from them;
+/// otherwise the dialog for the first data set comes first.
+pub fn new_graph(st: &St, ui: &Ui, a: CellRef, b: CellRef) {
+    let (spec, direct) = {
+        let s = st.borrow();
+        let spec = guess_spec(&s.sheet, a, b, s.lang);
+        let any = spec.series.iter().any(|se| !plot::extract(&s.sheet, &spec, se).points.is_empty());
+        (spec, b.col > a.col && any)
+    };
+    if direct {
+        open_window(st, ui, spec);
+        return;
+    }
+    match series_dialog(st, &PlotSpec::default(), &spec.series[0], SeriesMode::New) {
+        Some(se) => {
+            let mut sp = PlotSpec { series: vec![se], ..Default::default() };
+            labels_from_headers(&st.borrow().sheet, &mut sp);
+            open_window(st, ui, sp);
+        }
+        None => {
+            let _ = ui.table.clone().take_focus(); // the modal dialog took the keyboard
+        }
+    }
+}
+
+fn edit_selected(st: &St, g: &GraphWin) {
+    let mut g = g.clone();
+    let Some(i) = g.selected() else { return };
+    let spec = g.spec.borrow().clone();
+    let Some(cur) = spec.series.get(i) else { return };
+    if let Some(se) = series_dialog(st, &spec, cur, SeriesMode::Edit) {
+        g.spec.borrow_mut().series[i] = se;
+        g.refresh_list(Some(i));
+        g.view.redraw();
+    }
+}
+
 pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
     let lang = st.borrow().lang;
     let number = {
@@ -821,7 +1030,7 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
         *n += 1;
         *n
     };
-    let mut win = Window::default().with_size(760, 540);
+    let mut win = Window::default().with_size(960, 560);
     win.make_resizable(true);
     let mut col = Flex::default_fill().column();
     col.set_margin(0);
@@ -829,18 +1038,44 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
     let mut bar = Flex::default().row();
     bar.set_margin(4);
     bar.set_pad(6);
-    let edit = Button::default();
+    let props = Button::default();
     let save = Button::default();
     let print = Button::default();
     Frame::default();
-    bar.fixed(&edit, 100);
+    bar.fixed(&props, 170);
     bar.fixed(&save, 150);
     bar.fixed(&print, 110);
     bar.end();
     col.fixed(&bar, 36);
+    let mut body = Flex::default().row();
+    body.set_margin(0);
+    body.set_pad(0);
     let mut view = Frame::default();
     view.set_frame(FrameType::FlatBox);
     view.set_color(Color::White);
+    let mut panel = Flex::default().column();
+    panel.set_margin(6);
+    panel.set_pad(6);
+    let mut list_label = Frame::default();
+    list_label.set_align(Align::Left | Align::Inside);
+    let mut list = HoldBrowser::default();
+    list.set_trigger(CallbackTrigger::ReleaseAlways);
+    let add = Button::default();
+    let edit = Button::default();
+    let remove = Button::default();
+    let mut arrows = Flex::default().row();
+    arrows.set_pad(6);
+    let up = Button::default();
+    let down = Button::default();
+    arrows.end();
+    panel.fixed(&list_label, 20);
+    panel.fixed(&add, 30);
+    panel.fixed(&edit, 30);
+    panel.fixed(&remove, 30);
+    panel.fixed(&arrows, 30);
+    panel.end();
+    body.fixed(&panel, 200);
+    body.end();
     col.end();
     win.end();
 
@@ -853,19 +1088,28 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
             draw_graph(&s.sheet, &spec.borrow(), s.lang, f.x(), f.y(), f.w(), f.h());
         });
     }
-    let mut g = GraphWin { win: win.clone(), view: view.clone(), spec: spec.clone(), buttons: [edit, save, print], number };
+    let mut g = GraphWin {
+        win: win.clone(),
+        view: view.clone(),
+        spec: spec.clone(),
+        buttons: [props, save, print, add, edit, remove, up, down],
+        list,
+        list_label,
+        number,
+    };
     g.relabel(lang);
+    g.refresh_list(None);
 
+    // axes and titles
     {
         let (st, g2) = (st.clone(), g.clone());
         g.buttons[0].set_callback(move |_| {
-            let current = g2.spec.borrow().clone();
-            if let Some(new) = dialog(&st, &current, true) {
+            let Ok(lang) = st.try_borrow().map(|s| s.lang) else { return };
+            let cur = g2.spec.borrow().clone();
+            if let Some(new) = props_dialog(lang, &cur) {
                 *g2.spec.borrow_mut() = new;
                 let mut g3 = g2.clone();
-                if let Ok(s) = st.try_borrow() {
-                    g3.relabel(s.lang);
-                }
+                g3.relabel(lang);
                 g3.view.redraw();
             }
         });
@@ -877,6 +1121,75 @@ pub fn open_window(st: &St, ui: &Ui, spec: PlotSpec) {
     {
         let (st, g2) = (st.clone(), g.clone());
         g.buttons[2].set_callback(move |_| print_graph(&st, &g2));
+    }
+    // add a data set
+    {
+        let (st, g2) = (st.clone(), g.clone());
+        g.buttons[3].set_callback(move |_| {
+            let mut g3 = g2.clone();
+            let cur = g3.spec.borrow().clone();
+            if cur.series.len() >= MAX_SERIES {
+                return;
+            }
+            let Some(new) = st.try_borrow().ok().map(|s| suggest_series(&s.sheet, &cur, s.lang)) else { return };
+            if let Some(se) = series_dialog(&st, &cur, &new, SeriesMode::Add) {
+                let n = {
+                    let mut sp = g3.spec.borrow_mut();
+                    sp.series.push(se);
+                    if sp.series.len() == 1 {
+                        if let Ok(s) = st.try_borrow() {
+                            labels_from_headers(&s.sheet, &mut sp);
+                        }
+                    }
+                    sp.series.len()
+                };
+                g3.refresh_list(Some(n - 1));
+                g3.view.redraw();
+            }
+        });
+    }
+    {
+        let (st, g2) = (st.clone(), g.clone());
+        g.buttons[4].set_callback(move |_| edit_selected(&st, &g2));
+    }
+    // remove, move up, move down
+    for (k, delta) in [(5, 0i32), (6, -1), (7, 1)] {
+        let g2 = g.clone();
+        g.buttons[k].set_callback(move |_| {
+            let mut g3 = g2.clone();
+            let Some(i) = g3.selected() else { return };
+            let sel = {
+                let mut sp = g3.spec.borrow_mut();
+                let n = sp.series.len();
+                if i >= n {
+                    return;
+                }
+                if delta == 0 {
+                    sp.series.remove(i);
+                    if n > 1 { Some(i.min(n - 2)) } else { None }
+                } else {
+                    let j = i as i32 + delta;
+                    if j < 0 || j >= n as i32 {
+                        return;
+                    }
+                    sp.series.swap(i, j as usize);
+                    Some(j as usize)
+                }
+            };
+            g3.refresh_list(sel);
+            g3.view.redraw();
+        });
+    }
+    // list: click selects, double click edits
+    {
+        let (st, g2) = (st.clone(), g.clone());
+        g.list.set_callback(move |_| {
+            let mut g3 = g2.clone();
+            g3.update_buttons();
+            if app::event_clicks() && g3.selected().is_some() {
+                edit_selected(&st, &g3);
+            }
+        });
     }
     ui.graphs.borrow_mut().push(g);
     win.show();

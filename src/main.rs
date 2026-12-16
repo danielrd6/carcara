@@ -536,18 +536,12 @@ fn build_menu(st: &St, ui: &Ui) {
         let st = st.clone();
         let mut ui = ui.clone();
         menu.add(&format!("{}/{}", t.m_graph, t.m_new_graph), cmd | 'g', n, move |_| {
-            let spec = {
+            let (a, b) = {
                 let Ok(mut s) = st.try_borrow_mut() else { return };
                 end_edit(&mut s, &mut ui, true);
-                let (a, b) = s.sel();
-                graph::guess_spec(&s.sheet, a, b, s.lang)
+                s.sel()
             };
-            match graph::dialog(&st, &spec, false) {
-                Some(spec) => graph::open_window(&st, &ui, spec),
-                None => {
-                    let _ = ui.table.take_focus(); // the modal dialog took the keyboard
-                }
-            }
+            graph::new_graph(&st, &ui, a, b);
         });
     }
     {
