@@ -1,8 +1,9 @@
 //! Plot model: what to plot (a `PlotSpec`), extracting points from the sheet,
-//! and axis/tick computation. No GUI code, so it is unit-tested and will be
-//! reused by the regression module.
+//! axis/tick computation and the straight-line fits drawn on graphs. No GUI
+//! code, so it is unit-tested.
 
 use crate::formula::{CellRef, Value};
+use crate::regress::{self, Fit};
 use crate::sheet::Sheet;
 
 pub const MAX_SERIES: usize = 5;
@@ -43,6 +44,8 @@ pub struct Series {
     pub ex: ErrSpec,
     pub ey: ErrSpec,
     pub style: Style,
+    /// Draw the straight-line fit y = a + b·x of this data set.
+    pub fit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +153,101 @@ pub fn header(sheet: &Sheet, col: usize, data_first_row: usize) -> Option<String
     match sheet.get(CellRef::new(data_first_row - 1, col)) {
         Value::Text(t) if !t.trim().is_empty() => Some(t.trim().to_string()),
         _ => None,
+    }
+}
+
+// ------------------------------------------------------------ fits
+
+/// Why a data set's line couldn't be fitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitProblem {
+    /// Fewer than 2 points with σy, or 3 without.
+    TooFew,
+    /// All x equal (vertical line).
+    SameX,
+    /// σy given but missing or ≤ 0 for some point.
+    BadSigma,
+}
+
+/// Straight-line fit of a data set's plotted points, the same NR §15.2 fit
+/// as LINFIT: weighted by σy when the data set has one (constant or column),
+/// otherwise unweighted with σa, σb from the scatter. σx is not used.
+pub fn fit_series(points: &[Point], ey: ErrSpec) -> Result<Fit, FitProblem> {
+    let weighted = ey != ErrSpec::None;
+    if points.len() < if weighted { 2 } else { 3 } {
+        return Err(FitProblem::TooFew);
+    }
+    let sig = if weighted {
+        if points.iter().any(|p| !(p.ey > 0.0 && p.ey.is_finite())) {
+            return Err(FitProblem::BadSigma);
+        }
+        Some(points.iter().map(|p| p.ey).collect())
+    } else {
+        None
+    };
+    let d = regress::Data {
+        x: points.iter().map(|p| p.x).collect(),
+        y: points.iter().map(|p| p.y).collect(),
+        sig,
+        ..Default::default()
+    };
+    regress::fit(&d).map_err(|_| FitProblem::SameX)
+}
+
+/// The fitted line over [x_lo, x_hi] as polylines in data coordinates. On
+/// linear axes this is just the two end points. On log axes the straight
+/// line is a curve, so it is sampled (log-spaced along a log x axis) and
+/// broken wherever y ≤ 0 on a log y axis.
+pub fn fit_curve(f: &Fit, x_lo: f64, x_hi: f64, x_log: bool, y_log: bool) -> Vec<Vec<(f64, f64)>> {
+    let line = |x: f64| (x, f.a + f.b * x);
+    if !x_log && !y_log {
+        return vec![vec![line(x_lo), line(x_hi)]];
+    }
+    const N: usize = 200;
+    let mut out = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+    for i in 0..=N {
+        let t = i as f64 / N as f64;
+        let x = if x_log && x_lo > 0.0 { x_lo * (x_hi / x_lo).powf(t) } else { x_lo + (x_hi - x_lo) * t };
+        let p = line(x);
+        if y_log && p.1 <= 0.0 {
+            if cur.len() > 1 {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.clear();
+        } else {
+            cur.push(p);
+        }
+    }
+    if cur.len() > 1 {
+        out.push(cur);
+    }
+    out
+}
+
+/// "value ± σ" with σ rounded to two significant figures and the value to
+/// the same decimal place, as usual in lab reports. Very large or small
+/// numbers share a power of ten: "(6.674 ± 0.015)E-11".
+pub fn value_pm(v: f64, s: f64) -> String {
+    use crate::formula::format_number;
+    if !(s > 0.0 && s.is_finite() && v.is_finite()) {
+        return format!("{} ± {}", format_number(v), format_number(s));
+    }
+    // decimal position (power of ten) of σ's second significant figure
+    let mut e = s.log10().floor() as i32 - 1;
+    if (s / 10f64.powi(e)).round() >= 100.0 {
+        e += 1; // 9.96 rounds up to 10
+    }
+    let round_to = |x: f64, p: i32| (x / 10f64.powi(p)).round() * 10f64.powi(p) + 0.0; // + 0.0 turns -0 into 0
+    let k = v.abs().max(s).log10().floor() as i32;
+    if !(-3..6).contains(&k) {
+        let dec = (k - e).max(0) as usize;
+        let sc = 10f64.powi(k);
+        let (m, ms) = (round_to(v, e) / sc + 0.0, round_to(s, e) / sc);
+        format!("({:.*} ± {:.*})E{}", dec, m, dec, ms, k)
+    } else {
+        let dec = (-e).max(0) as usize;
+        format!("{:.*} ± {:.*}", dec, round_to(v, e), dec, round_to(s, e))
     }
 }
 
@@ -384,7 +482,7 @@ mod tests {
             &["1.5", "=2*5", ""],
             &["2", "=1/0", "0.1"],
         ]);
-        let s = Series { name: "a".into(), x_col: 0, y_col: 1, ex: ErrSpec::Const(-0.05), ey: ErrSpec::Column(2), style: Style::Points };
+        let s = Series { name: "a".into(), x_col: 0, y_col: 1, ex: ErrSpec::Const(-0.05), ey: ErrSpec::Column(2), style: Style::Points, fit: false };
         let e = extract(&sh, &spec(1, 6, s.clone()), &s);
         assert_eq!(e.points.len(), 3);
         assert_eq!(e.points[1], Point { x: 0.5, y: 1.2, ex: 0.05, ey: 0.2 });
@@ -398,7 +496,7 @@ mod tests {
     #[test]
     fn live_values_follow_the_sheet() {
         let mut sh = sheet(&[&["1", "2"], &["2", "=A2*10"]]);
-        let s = Series { name: String::new(), x_col: 0, y_col: 1, ex: ErrSpec::None, ey: ErrSpec::None, style: Style::Lines };
+        let s = Series { name: String::new(), x_col: 0, y_col: 1, ex: ErrSpec::None, ey: ErrSpec::None, style: Style::Lines, fit: false };
         let sp = spec(0, 1, s.clone());
         assert_eq!(extract(&sh, &sp, &s).points[1].y, 20.0);
         sh.set(CellRef::new(1, 0), "3");
@@ -449,10 +547,65 @@ mod tests {
         assert!(a.ticks.len() >= 2);
     }
 
+    fn pts(xy: &[(f64, f64)], ey: f64) -> Vec<Point> {
+        xy.iter().map(|&(x, y)| Point { x, y, ex: 0.0, ey }).collect()
+    }
+
+    #[test]
+    fn fits() {
+        let p = pts(&[(0.0, 1.0), (1.0, 3.1), (2.0, 4.9), (3.0, 7.0)], 0.1);
+        // weighted with a constant σ gives the same a, b as unweighted, but
+        // σa, σb come from σ instead of the scatter
+        let w = fit_series(&p, ErrSpec::Const(0.1)).unwrap();
+        let u = fit_series(&p, ErrSpec::None).unwrap();
+        assert!(w.weighted && !u.weighted);
+        assert!((w.a - u.a).abs() < 1e-12 && (w.b - u.b).abs() < 1e-12);
+        assert!((w.b - 1.98).abs() < 1e-12 && (w.a - 1.03).abs() < 1e-12);
+        assert!((w.sb - 0.1 / 5f64.sqrt()).abs() < 1e-12); // σ/sqrt(Σ(x-x̄)²)
+        assert!(w.sa != u.sa);
+        assert_eq!(fit_series(&p[..2], ErrSpec::None).unwrap_err(), FitProblem::TooFew);
+        assert!(fit_series(&p[..2], ErrSpec::Column(2)).is_ok());
+        let mut bad = p.clone();
+        bad[2].ey = 0.0; // empty σ cell
+        assert_eq!(fit_series(&bad, ErrSpec::Column(2)).unwrap_err(), FitProblem::BadSigma);
+        assert!(fit_series(&bad, ErrSpec::None).is_ok());
+        let same = pts(&[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0)], 0.0);
+        assert_eq!(fit_series(&same, ErrSpec::None).unwrap_err(), FitProblem::SameX);
+    }
+
+    #[test]
+    fn fit_curves() {
+        let f = fit_series(&pts(&[(1.0, -1.0), (2.0, 1.0), (3.0, 3.0)], 0.0), ErrSpec::None).unwrap(); // y = 2x - 3
+        assert_eq!(fit_curve(&f, 1.0, 3.0, false, false), vec![vec![(1.0, -1.0), (3.0, 3.0)]]);
+        // log y: the part with y ≤ 0 (x ≤ 1.5) is left out
+        let c = fit_curve(&f, 1.0, 3.0, false, true);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].iter().all(|p| p.1 > 0.0) && c[0][0].0 > 1.499 && c[0][0].0 < 1.52);
+        assert_eq!(c[0].last().unwrap().0, 3.0);
+        // log x: samples evenly spaced in log x, ends exact
+        let c = fit_curve(&f, 1.0, 100.0, true, false);
+        assert_eq!(c[0].len(), 201);
+        assert!((c[0][100].0 - 10.0).abs() < 1e-9 && (c[0][200].0 - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn plus_minus() {
+        assert_eq!(value_pm(1.03, 0.0447), "1.030 ± 0.045");
+        assert_eq!(value_pm(9.8123, 0.0996), "9.81 ± 0.10"); // σ rounds up a decade
+        assert_eq!(value_pm(12345.0, 230.0), "12350 ± 230");
+        assert_eq!(value_pm(-0.0004, 0.012), "0.000 ± 0.012"); // no "-0.000"
+        assert_eq!(value_pm(2.5, 1.0), "2.5 ± 1.0");
+        assert_eq!(value_pm(6.674e-11, 1.5e-15), "(6.67400 ± 0.00015)E-11");
+        assert_eq!(value_pm(3.0e8, 2.4e6), "(3.000 ± 0.024)E8");
+        assert_eq!(value_pm(1.5e-5, 2e-6), "(1.50 ± 0.20)E-5");
+        assert_eq!(value_pm(-2.0e7, 3.0e5), "(-2.000 ± 0.030)E7");
+        assert_eq!(value_pm(5.0, 0.0), "5 ± 0");
+    }
+
     #[test]
     fn log_extraction() {
         let sh = sheet(&[&["0", "1"], &["1", "-2"], &["2", "4"], &["3", "8"], &["x", "1"]]);
-        let s = Series { name: String::new(), x_col: 0, y_col: 1, ex: ErrSpec::None, ey: ErrSpec::Const(5.0), style: Style::LinesPoints };
+        let s = Series { name: String::new(), x_col: 0, y_col: 1, ex: ErrSpec::None, ey: ErrSpec::Const(5.0), style: Style::LinesPoints, fit: false };
         let mut sp = spec(0, 4, s.clone());
         sp.x_log = true;
         sp.y_log = true;

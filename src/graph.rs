@@ -2,8 +2,9 @@
 //! update, printing, image export). The data side lives in `plot.rs`.
 
 use crate::formula::{col_name, CellRef};
-use crate::i18n::Lang;
-use crate::plot::{self, ErrSpec, PlotSpec, Point, Series, Style, MAX_SERIES};
+use crate::i18n::{Lang, Texts};
+use crate::plot::{self, ErrSpec, FitProblem, PlotSpec, Point, Series, Style, MAX_SERIES};
+use crate::regress::Fit;
 use crate::sheet::Sheet;
 use crate::{St, Ui};
 use fltk::{
@@ -71,6 +72,15 @@ struct SeriesRow {
     ey: Choice,
     ey_val: Input,
     style: Choice,
+    fit: CheckButton,
+}
+
+pub(crate) fn fit_problem_text(p: FitProblem, t: &Texts) -> &'static str {
+    match p {
+        FitProblem::TooFew => t.g_fit_few,
+        FitProblem::SameX => t.g_fit_samex,
+        FitProblem::BadSigma => t.g_fit_sigma,
+    }
 }
 
 /// Error choice index: 0 = none, 1 = constant, 2.. = column (index - 2).
@@ -99,7 +109,7 @@ pub fn guess_spec(sheet: &Sheet, a: CellRef, b: CellRef, lang: Lang) -> PlotSpec
     let (_, ncols) = sheet.extent();
     let width = b.col - a.col + 1;
     let mut series: Vec<Series> = Vec::new();
-    let s = |x, y, ex, ey| Series { name: String::new(), x_col: x, y_col: y, ex, ey, style: Style::Points };
+    let s = |x, y, ex, ey| Series { name: String::new(), x_col: x, y_col: y, ex, ey, style: Style::Points, fit: false };
     match width {
         2 => series.push(s(a.col, a.col + 1, ErrSpec::None, ErrSpec::None)),
         3 => series.push(s(a.col, a.col + 1, ErrSpec::None, ErrSpec::Column(a.col + 2))),
@@ -160,21 +170,24 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
     };
     let t = lang.t();
 
-    const W: i32 = 900;
+    const W: i32 = 960;
     const RH: i32 = 30;
     let h = 36 + RH * MAX_SERIES as i32 + 12 + 38 + 3 * 32 + 8 + 48 + 46;
     let mut win = Window::default().with_size(W, h).with_label(if editing { t.g_edit } else { t.g_new });
     win.set_border(true);
 
     // column layout of the series table: (x, width)
-    let cx = [(10, 24), (38, 124), (166, 125), (295, 125), (424, 102), (530, 56), (592, 102), (698, 56), (760, 130)];
-    let heads = ["", t.g_name, t.g_x, t.g_y, t.g_ex, "", t.g_ey, "", t.g_style];
+    let cx = [(10, 24), (38, 124), (166, 125), (295, 125), (424, 102), (530, 56), (592, 102), (698, 56), (760, 130), (898, 56)];
+    let heads = ["", t.g_name, t.g_x, t.g_y, t.g_ex, "", t.g_ey, "", t.g_style, t.g_fit];
     for (i, hd) in heads.iter().enumerate() {
         if !hd.is_empty() {
             let mut f = Frame::new(cx[i].0, 12, cx[i].1, 20, None);
             f.set_label(hd);
             f.set_align(Align::Left | Align::Inside);
             f.set_label_color(Color::from_hex(0x555555));
+            if i == 9 {
+                f.set_tooltip(t.g_fit_tip);
+            }
         }
     }
 
@@ -190,6 +203,8 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
         let mut ey = Choice::new(cx[6].0, y, cx[6].1, 26, None);
         let ey_val = Input::new(cx[7].0, y, cx[7].1, 26, None);
         let mut style = Choice::new(cx[8].0, y, cx[8].1, 26, None);
+        let mut fit = CheckButton::new(cx[9].0 + 14, y, 24, 24, None);
+        fit.set_tooltip(t.g_fit_tip);
         for st_name in t.g_styles {
             style.add_choice(&menu_label(st_name));
         }
@@ -204,7 +219,7 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
                 e.add_choice(c);
             }
         }
-        rows.push(SeriesRow { on, name, x, y: yc, ex, ex_val, ey, ey_val, style });
+        rows.push(SeriesRow { on, name, x, y: yc, ex, ex_val, ey, ey_val, style, fit });
     }
     // fill from the initial spec; unused rows suggest columns not used yet
     let used: Vec<usize> = initial
@@ -235,6 +250,7 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
                 r.ey.set_value(ei);
                 r.ey_val.set_value(&ev);
                 r.style.set_value(Style::ALL.iter().position(|x| *x == s.style).unwrap_or(0) as i32);
+                r.fit.set_checked(s.fit);
             }
             None => {
                 r.on.set_checked(false);
@@ -245,6 +261,7 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
                 r.ex.set_value(0);
                 r.ey.set_value(0);
                 r.style.set_value(0);
+                r.fit.set_checked(false);
             }
         }
     }
@@ -316,6 +333,7 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
                     ex,
                     ey,
                     style: Style::ALL[(r.style.value().max(0) as usize).min(2)],
+                    fit: r.fit.is_checked(),
                 });
             }
             if series.is_empty() {
@@ -345,7 +363,7 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
             let mut summary = summary.clone();
             for r in rows.iter() {
                 let on = r.on.is_checked();
-                for w in [r.name.as_base_widget(), r.x.as_base_widget(), r.y.as_base_widget(), r.ex.as_base_widget(), r.ey.as_base_widget(), r.style.as_base_widget()] {
+                for w in [r.name.as_base_widget(), r.x.as_base_widget(), r.y.as_base_widget(), r.ex.as_base_widget(), r.ey.as_base_widget(), r.style.as_base_widget(), r.fit.as_base_widget()] {
                     let mut w = w;
                     if on { w.activate() } else { w.deactivate() }
                 }
@@ -376,6 +394,12 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
                         if !e.nonpositive.is_empty() {
                             any_skipped = true;
                             p += &format!(" — {}", t.g_nonpos.replace("{}", &rows_list(&e.nonpositive)));
+                        }
+                        if se.fit && !e.points.is_empty() {
+                            if let Err(fp) = plot::fit_series(&e.points, se.ey) {
+                                any_skipped = true;
+                                p += &format!(" — {}", t.g_fit_fail.replace("{}", fit_problem_text(fp, t)));
+                            }
                         }
                         let _ = i;
                         parts.push(p);
@@ -411,6 +435,10 @@ pub fn dialog(st: &St, initial: &PlotSpec, editing: bool) -> Option<PlotSpec> {
         let auto = Rc::new(auto);
         {
             let (u, a) = (update.clone(), auto.clone());
+            r.fit.clone().set_callback({
+                let u = update.clone();
+                move |_| u()
+            });
             r.on.clone().set_callback(move |_| {
                 a(false);
                 u()
@@ -521,6 +549,9 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
 
     let data: Vec<Vec<Point>> = spec.series.iter().map(|s| plot::extract(sheet, spec, s).points).collect();
     let all: Vec<Point> = data.iter().flatten().copied().collect();
+    // straight-line fits of the data sets that ask for one, from the plotted points
+    let fits: Vec<Option<Result<Fit, FitProblem>>> =
+        spec.series.iter().zip(&data).map(|(s, pts)| s.fit.then(|| plot::fit_series(pts, s.ey))).collect();
 
     // title
     let mut top = y + 12;
@@ -558,6 +589,49 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
     }
     let fx = |v: f64| left + (ax.frac(v) * pw as f64).round() as i32;
     let fy = |v: f64| bottom - (ay.frac(v) * ph as f64).round() as i32;
+
+    // fitted lines in pixels, over each data set's x range (clamped so a
+    // log-axis curve heading to y = 0 stays within what FLTK can draw)
+    let to_px = |(vx, vy): (f64, f64)| (fx(vx).clamp(-30000, 30000), fy(vy).clamp(-30000, 30000));
+    let curves: Vec<(usize, Vec<Vec<(i32, i32)>>)> = fits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            let Some(Ok(f)) = f else { return None };
+            let lo = data[i].iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let hi = data[i].iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            let segs = plot::fit_curve(f, lo, hi, spec.x_log, spec.y_log);
+            Some((i, segs.into_iter().map(|c| c.into_iter().map(to_px).collect()).collect()))
+        })
+        .collect();
+    // what the legend and the fit box should avoid covering, with weights:
+    // hiding a data point is worse than hiding a stretch of fitted line
+    let mut occupied: Vec<(i32, i32, usize)> = all.iter().map(|p| (fx(p.x), fy(p.y), 10)).collect();
+    for (_, segs) in &curves {
+        for w in segs.iter().flat_map(|c| c.windows(2)) {
+            let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+            let n = ((x1 - x0).abs().max((y1 - y0).abs()) / 8).clamp(1, 200);
+            occupied.extend((0..=n).map(|k| (x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n, 1)));
+        }
+    }
+    // corner (top right, top left, bottom right, bottom left) where a w×h box
+    // covers the least of those, staying clear of `avoid` when possible
+    let corner = |bw: i32, bh: i32, avoid: Option<(i32, i32, i32, i32)>| {
+        let corners = [
+            (right - bw - 8, top + 8),
+            (left + 8, top + 8),
+            (right - bw - 8, bottom - bh - 8),
+            (left + 8, bottom - bh - 8),
+        ];
+        let overlaps = |(cx, cy): (i32, i32)| {
+            avoid.is_some_and(|(ax, ay, aw, ah)| cx < ax + aw + 4 && ax < cx + bw + 4 && cy < ay + ah + 4 && ay < cy + bh + 4)
+        };
+        let hidden = |(cx, cy): (i32, i32)| {
+            let inside = |px: i32, py: i32| px >= cx - 6 && px <= cx + bw + 6 && py >= cy - 6 && py <= cy + bh + 6;
+            occupied.iter().filter(|&&(px, py, _)| inside(px, py)).map(|o| o.2).sum::<usize>()
+        };
+        corners.into_iter().min_by_key(|c| (overlaps(*c), hidden(*c))).unwrap()
+    };
 
     // grid, ticks and tick labels
     draw::set_line_style(LineStyle::Solid, 1);
@@ -618,6 +692,14 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
             draw::set_line_style(LineStyle::Solid, 0);
         }
     }
+    for (i, segs) in &curves {
+        draw::set_draw_color(Color::from_hex(COLORS[i % MAX_SERIES]));
+        draw::set_line_style(LineStyle::Solid, 2);
+        for w in segs.iter().flat_map(|c| c.windows(2)) {
+            draw::draw_line(w[0].0, w[0].1, w[1].0, w[1].1);
+        }
+        draw::set_line_style(LineStyle::Solid, 0);
+    }
     for (i, pts) in data.iter().enumerate() {
         let col = Color::from_hex(COLORS[i % MAX_SERIES]);
         draw::set_draw_color(col);
@@ -653,26 +735,14 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
     draw::pop_clip();
 
     // legend when there is more than one data set
+    let mut legend_rect = None;
     if spec.series.len() > 1 {
         draw::set_font(Font::Helvetica, 13);
         let lw = spec.series.iter().map(|s| draw::width(&s.name) as i32).max().unwrap_or(0) + 46;
         let lh = 20 * spec.series.len() as i32 + 8;
-        // corner where the legend hides the fewest points (ties: top right)
-        let corners = [
-            (right - lw - 8, top + 8),
-            (left + 8, top + 8),
-            (right - lw - 8, bottom - lh - 8),
-            (left + 8, bottom - lh - 8),
-        ];
-        let hidden = |(cx, cy): (i32, i32)| {
-            all.iter()
-                .filter(|p| {
-                    let (px, py) = (fx(p.x), fy(p.y));
-                    px >= cx - 6 && px <= cx + lw + 6 && py >= cy - 6 && py <= cy + lh + 6
-                })
-                .count()
-        };
-        let (lx, ly) = corners.into_iter().min_by_key(|c| hidden(*c)).unwrap();
+        // corner where the legend hides the fewest points and lines (ties: top right)
+        let (lx, ly) = corner(lw, lh, None);
+        legend_rect = Some((lx, ly, lw, lh));
         draw::set_draw_color(Color::White);
         draw::draw_rectf(lx, ly, lw, lh);
         draw::set_draw_color(Color::from_hex(0xaaaaaa));
@@ -691,6 +761,51 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
             }
             draw::set_draw_color(Color::Black);
             draw::draw_text2(&s.name, lx + 38, cy - 9, lw - 40, 18, Align::Left);
+        }
+    }
+
+    // box with the fitted coefficients: "a = 1.03 ± 0.05" etc. With several
+    // data sets each fit is headed by its name and a sample of its line.
+    if fits.iter().any(Option::is_some) {
+        let t = lang.t();
+        let multi = spec.series.len() > 1;
+        // (sample of data set i, x offset, text)
+        let mut lines: Vec<(Option<usize>, i32, String)> = Vec::new();
+        if fits.iter().any(|f| matches!(f, Some(Ok(_)))) {
+            lines.push((None, 8, "y = a + b·x".to_string()));
+        }
+        let ind = if multi { 38 } else { 8 };
+        for (i, f) in fits.iter().enumerate() {
+            let Some(f) = f else { continue };
+            if multi {
+                lines.push((Some(i), 38, spec.series[i].name.clone()));
+            }
+            match f {
+                Ok(f) => {
+                    lines.push((None, ind, format!("a = {}", plot::value_pm(f.a, f.sa))));
+                    lines.push((None, ind, format!("b = {}", plot::value_pm(f.b, f.sb))));
+                }
+                Err(p) => lines.push((None, ind, t.g_fit_fail.replace("{}", fit_problem_text(*p, t)))),
+            }
+        }
+        draw::set_font(Font::Helvetica, 13);
+        let bw = lines.iter().map(|(_, off, s)| off + draw::width(s) as i32).max().unwrap_or(0) + 10;
+        let bh = 18 * lines.len() as i32 + 8;
+        let (bx, by) = corner(bw, bh, legend_rect);
+        draw::set_draw_color(Color::White);
+        draw::draw_rectf(bx, by, bw, bh);
+        draw::set_draw_color(Color::from_hex(0xaaaaaa));
+        draw::draw_rect(bx, by, bw, bh);
+        for (k, (sample, off, text)) in lines.iter().enumerate() {
+            let cy = by + 13 + 18 * k as i32;
+            if let Some(i) = sample {
+                draw::set_draw_color(Color::from_hex(COLORS[i % MAX_SERIES]));
+                draw::set_line_style(LineStyle::Solid, 2);
+                draw::draw_line(bx + 6, cy, bx + 30, cy);
+                draw::set_line_style(LineStyle::Solid, 0);
+            }
+            draw::set_draw_color(Color::Black);
+            draw::draw_text2(text, bx + off, cy - 9, bw - off - 2, 18, Align::Left);
         }
     }
     draw::set_line_style(LineStyle::Solid, 0);

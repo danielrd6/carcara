@@ -161,6 +161,18 @@ dotted...) so it stays distinguishable when printed in black and white.
 * an error bar reaching zero or below runs off the edge of the graph, with no
   cap at that end.
 
+**Linear fit:** tick *Ajuste* on a data set to draw its straight-line fit
+y = a + b·x, in the data set's colour, from its smallest to its largest x. It
+is the same fit as *Análise → Regressão linear* (NR §15.2), made from the
+points in the graph: weighted by σY when the data set has one (constant or
+column), unweighted otherwise; σX is not used. A box in a corner of the graph
+(the one hiding the fewest points) gives a ± σa and b ± σb, with σ rounded to
+two significant figures and the value to the same decimal place. With several
+data sets, each fit in the box is headed by its name and a sample of its line.
+If a fit can't be made (too few points, all x equal, or σY ≤ 0 or empty for
+some point), the box and the dialog summary say why. On log axes the straight
+line is drawn as the curve it becomes.
+
 Graph windows update live as the sheet changes. Each one has:
 * **Edit...** to reopen the dialog;
 * **Save image...** for PNG or SVG (at the window's size);
@@ -224,7 +236,8 @@ Pasted data is never converted.
   recursion, cycle detection), CSV/clipboard I/O, unit tests.
 * `src/i18n.rs`: all user-visible text in pt-BR, en and es, plus the saved language setting.
 * `src/plot.rs`: graph model, with no GUI code: data sets, reading points from the
-  sheet, axis ranges and ticks. The regression module will build on it.
+  sheet, axis ranges and ticks, and the fits drawn on graphs (`fit_series`,
+  `fit_curve`, `value_pm`).
 * `src/graph.rs`: graph dialog, graph windows, drawing, printing, PNG/SVG export.
 * `src/regress.rs`: straight-line fit (NR §15.2) and incomplete gamma Q, with
   no GUI code. Tests compare against closed-form formulas and NumPy/SciPy.
