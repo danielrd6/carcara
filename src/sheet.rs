@@ -182,11 +182,21 @@ impl Sheet {
 
     // ------------------------------------------------------------ text I/O
 
-    /// Rectangle of inputs as tab-separated text (for the clipboard).
+    /// Rectangle of inputs as tab-separated text (for the clipboard), the
+    /// format Excel and LibreOffice use. A cell holding a tab or a line
+    /// break, or starting with a quote mark, is put in quotes (as Excel does)
+    /// so that pasting gives it back unchanged.
     pub fn to_tsv(&self, tl: CellRef, br: CellRef) -> String {
+        let quote = |v: &str| -> String {
+            if v.contains(['\t', '\n', '\r']) || v.starts_with('"') {
+                format!("\"{}\"", v.replace('"', "\"\""))
+            } else {
+                v.to_string()
+            }
+        };
         let mut s = String::new();
         for row in tl.row..=br.row {
-            let line: Vec<&str> = (tl.col..=br.col).map(|c| self.input(CellRef::new(row, c))).collect();
+            let line: Vec<String> = (tl.col..=br.col).map(|c| quote(self.input(CellRef::new(row, c)))).collect();
             s.push_str(&line.join("\t"));
             s.push('\n');
         }
@@ -236,7 +246,7 @@ impl Sheet {
     /// Returns the size (rows, cols) of the pasted block.
     #[allow(dead_code)]
     pub fn paste_text(&mut self, at: CellRef, text: &str) -> (usize, usize) {
-        let rows = parse_delimited(text);
+        let rows = parse_clipboard(text);
         let h = rows.len();
         let w = rows.iter().map(|r| r.len()).max().unwrap_or(0);
         let mut items = Vec::new();
@@ -269,7 +279,7 @@ pub fn paste_plan(
     br: CellRef,
     max_cols: usize,
 ) -> (Vec<(CellRef, String)>, CellRef) {
-    let block = parse_delimited(text);
+    let block = parse_clipboard(text);
     let h = block.len();
     let w = block.iter().map(|r| r.len()).max().unwrap_or(0);
     if h == 0 || w == 0 {
@@ -330,9 +340,20 @@ fn guess_delimiter(text: &str) -> char {
     }
 }
 
-/// Minimal RFC-4180 style parser with quoted fields.
+/// Parse a file's text, guessing its delimiter (see `guess_delimiter`).
 pub fn parse_delimited(text: &str) -> Vec<Vec<String>> {
-    let delim = guess_delimiter(text);
+    parse_with(text, guess_delimiter(text))
+}
+
+/// Parse clipboard text. The clipboard is always tab-separated (as Excel and
+/// LibreOffice copy), so commas and semicolons inside a cell, e.g. in
+/// `=LOG(4, 2)`, never split it.
+pub fn parse_clipboard(text: &str) -> Vec<Vec<String>> {
+    parse_with(text, '\t')
+}
+
+/// Minimal RFC-4180 style parser with quoted fields.
+fn parse_with(text: &str, delim: char) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -664,6 +685,44 @@ mod tests {
             }
         }
         assert_eq!(checked, 45, "number of examples checked in docs/functions.md");
+    }
+
+    /// Copy → paste must give back exactly what was copied, whatever the
+    /// cells contain: argument separators, tabs, line breaks or quotes.
+    #[test]
+    fn copy_paste_round_trip() {
+        let cells = [
+            "=LOG(4, 2)",
+            "=IF(A1>0; 1; 2)",
+            "3,14",
+            "a;b;c",
+            "two\twords",
+            "line 1\nline 2",
+            "\"quoted\" text",
+            "say \"hi\"",
+            "",
+        ];
+        for (i, c) in cells.iter().enumerate() {
+            // one cell at a time, and all of them as a column
+            let mut sh = Sheet::new();
+            sh.set(r("A1"), c);
+            let text = sh.to_tsv(r("A1"), r("A1"));
+            // pasted as outside text, so no reference shifting is involved
+            let (edits, end) = paste_plan(&text, None, r("C1"), r("C1"), 52);
+            assert_eq!(end, r("C1"), "cell {}: {:?} became {:?}", i, c, edits);
+            assert_eq!(edits, vec![(r("C1"), c.to_string())], "cell {}", i);
+        }
+        let mut sh = Sheet::new();
+        sh.set_many(cells.iter().enumerate().map(|(i, c)| (CellRef::new(i, 0), c.to_string())));
+        sh.set(r("B1"), "=SUM(A1, 2)");
+        let n = cells.len() - 1;
+        let text = sh.to_tsv(r("A1"), CellRef::new(n, 1));
+        let (edits, end) = paste_plan(&text, None, r("D1"), r("D1"), 52);
+        assert_eq!(end, CellRef::new(n, 4));
+        for (i, c) in cells.iter().enumerate() {
+            assert!(edits.contains(&(CellRef::new(i, 3), c.to_string())), "row {}: {:?}", i, c);
+        }
+        assert!(edits.contains(&(r("E1"), "=SUM(A1, 2)".to_string())));
     }
 
     #[test]
