@@ -667,14 +667,14 @@ impl Parser {
 
 // ---------------------------------------------------------------- LINFIT
 
-/// LINFIT(x; y; [σy]; "quantity"): straight-line fit y = a + b·x (see
-/// `regress`). x and y are ranges of equal size, paired cell by cell; σy is
-/// a range of the same size, a number (the same σ for every point), or left
-/// out for no uncertainties. Quantity: a, b, sa, sb, cov, rab, chi2, chi2r,
-/// dof, n, q, sy, r.
+/// LINFIT(x; y; [σy; [σx]]; "quantity"): straight-line fit y = a + b·x (see
+/// `regress`). x and y are ranges of equal size, paired cell by cell; σy and
+/// σx are ranges of the same size or numbers (the same σ for every point).
+/// σy may be left out for no uncertainties; with σx, σy = 0 means y exact.
+/// Quantity: a, b, sa, sb, cov, rab, chi2, chi2r, dof, n, q, sy, r.
 fn linfit(args: &[Expr], src: &dyn CellSource) -> Result<Value, ErrKind> {
     use crate::regress::{self, CollectError, SigmaArg};
-    if args.len() != 3 && args.len() != 4 {
+    if !(3..=5).contains(&args.len()) {
         return Err(ErrKind::Value);
     }
     let grid = |e: &Expr| -> Result<Vec<Value>, ErrKind> {
@@ -687,19 +687,24 @@ fn linfit(args: &[Expr], src: &dyn CellSource) -> Result<Value, ErrKind> {
     let xs = grid(&args[0])?;
     let ys = grid(&args[1])?;
     let what = eval_inner(args.last().unwrap(), src)?.to_text()?;
-    let sig_grid;
-    let sig = if args.len() == 4 {
-        match &args[2] {
-            Expr::Range(..) => {
-                sig_grid = grid(&args[2])?;
-                SigmaArg::Values(&sig_grid)
-            }
-            e => SigmaArg::Const(eval_inner(e, src)?.to_number()?),
+    // a range gives one σ per point; anything else is a constant σ
+    let sigma_grid = |e: &Expr| -> Result<Option<Vec<Value>>, ErrKind> {
+        match e {
+            Expr::Range(..) => Ok(Some(grid(e)?)),
+            _ => Ok(None),
         }
-    } else {
-        SigmaArg::None
     };
-    let data = regress::collect(&xs, &ys, sig).map_err(|e| match e {
+    fn sigma_arg<'a>(e: &Expr, g: &'a Option<Vec<Value>>, src: &dyn CellSource) -> Result<SigmaArg<'a>, ErrKind> {
+        Ok(match g {
+            Some(v) => SigmaArg::Values(v),
+            None => SigmaArg::Const(eval_inner(e, src)?.to_number()?),
+        })
+    }
+    let sy_grid = if args.len() >= 4 { sigma_grid(&args[2])? } else { None };
+    let sx_grid = if args.len() == 5 { sigma_grid(&args[3])? } else { None };
+    let sig = if args.len() >= 4 { sigma_arg(&args[2], &sy_grid, src)? } else { SigmaArg::None };
+    let sx = if args.len() == 5 { sigma_arg(&args[3], &sx_grid, src)? } else { SigmaArg::None };
+    let data = regress::collect(&xs, &ys, sig, sx).map_err(|e| match e {
         CollectError::Shape => ErrKind::Value,
         CollectError::BadSigma(_) | CollectError::BadConstSigma => ErrKind::Num,
     })?;

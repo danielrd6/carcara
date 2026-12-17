@@ -184,7 +184,7 @@ y = a + b·x) or *Função* (a function you type). Switching to another data set
 keeps what you set for the previous one; *OK* applies the fits of all of them.
 
 * **Straight line:** the same fit as *Análise → Regressão linear*
-  (NR §15.2, analytical).
+  (NR §15.2, analytical; York's method when the data set has σX).
 * **Function:** type the right-hand side of y = f(x), using `x` and names of
   your choice for the parameters, with the spreadsheet's operators and
   functions: `A*exp(-x/tau) + c`, `a + b*x + c*x^2`, `A*sin(w*x + phi)`,
@@ -195,14 +195,32 @@ keeps what you set for the previous one; *OK* applies the fits of all of them.
   function with several minima (a sine's frequency, for example) needs
   initial values near the answer.
 
-Both kinds are fitted to the points in the graph: weighted by σY when the data
-set has one (constant or column), unweighted otherwise, with the uncertainties
-then scaled by the scatter of the residuals; σX is not used. The dialog shows
-the result as you type: each parameter ± its uncertainty, χ²/ν and Q with σY,
-or the standard deviation of the residuals without. Errors in the function, an
-invalid initial value, too few points, a function that can't be calculated at
-some x with the initial values (`ln(x - c)` below x = c...), redundant
-parameters (`a*b*x`) or a fit that doesn't converge are reported there.
+Both kinds are fitted to the points in the graph: weighted by σY and/or σX when
+the data set has them (constant or column), unweighted otherwise, with the
+uncertainties then scaled by the scatter of the residuals. The dialog says
+which weighting is used and shows the result as you type: each parameter ± its
+uncertainty, χ²/ν and Q with σ, or the standard deviation of the residuals
+without. Errors in the function, an invalid initial value, too few points, a
+function that can't be calculated at some x with the initial values
+(`ln(x - c)` below x = c...), redundant parameters (`a*b*x`) or a fit that
+doesn't converge are reported there.
+
+**Errors in x (σX):** an error in x moves a point sideways, which on a curve of
+slope f′(x) looks like an error f′(x)·σx in y. So with σX each point counts with
+its *effective variance* σᵢ² = σyᵢ² + (f′(xᵢ)·σxᵢ)², and the fit minimises
+χ² = Σ ((yᵢ − f(xᵢ))/σᵢ)². Since σᵢ depends on the parameters through the slope,
+this is done iteratively: for the straight line by York's method (York et al.
+2004, NR §15.3), for a function by Levenberg–Marquardt on the residuals with
+σᵢ recomputed at every step (f′ taken numerically). Both give the same line
+for `a + b*x`. Notes:
+* A data set may have σX without σY (y exact). With both, a point may have
+  σy = 0 or σx = 0 (e.g. an empty cell), but not both. Without σX, every point
+  needs σy > 0, as before.
+* χ² with σX can have more than one minimum. The function fit therefore first
+  fits without σX, from your initial values, and starts from that result; the
+  straight line scans all slopes before refining.
+* σX = 0 everywhere gives the same fit as without σX. A fit with σy = 0 where
+  the curve is flat fails, with a message: that point would have no σ.
 
 The curve is drawn in the data set's colour, from its smallest to its largest
 x (broken where the function can't be calculated, or where y ≤ 0 on a log y
@@ -228,17 +246,19 @@ stay readable when printed in black and white.
 
 ### Linear regression
 *Análise → Regressão linear...* (Ctrl+L) fits a straight line **y = a + b·x**
-by least squares, following Numerical Recipes §15.2 (routine `fit`). The dialog
-asks for the x and y columns, the uncertainty in y (*nenhuma*, *constante* or a
-column), the rows, and where to put the results. It is pre-filled from the
-selection (2 columns: x, y; 3 columns: x, y, σy). A live preview shows N, a ± σa,
-b ± σb, χ²/ν (and Q), and warns about skipped rows, problems such as σ ≤ 0,
-and results that would overwrite cells.
+by least squares, following Numerical Recipes §15.2 (routine `fit`), or York's
+method when x has uncertainties too. The dialog asks for the x and y columns,
+the uncertainties in y and in x (each *nenhuma*, *constante* or a column), the
+rows, and where to put the results. It is pre-filled from the selection
+(2 columns: x, y; 3 columns: x, y, σy; 4 columns: x, σx, y, σy, as for graphs).
+A live preview shows N, a ± σa, b ± σb, χ²/ν (and Q), and warns about skipped
+rows, problems such as a point without σ, and results that would overwrite
+cells.
 
 *Inserir na planilha* writes a 13 × 3 results table (labels in the current
 language) whose values are **live formulas**: if the data changes, the results
 follow. The table has a and b with their uncertainties, cov(a, b), r(a, b), N,
-ν = N − 2, χ², χ²/ν, then Q (with σy) or the estimated σ of y (without σy), and
+ν = N − 2, χ², χ²/ν, then Q (with σ) or the estimated σ of y (without σ), and
 Pearson's r.
 
 * **With σy:** weights 1/σᵢ²; σa and σb come from the σᵢ; Q = Q(ν/2, χ²/2) is
@@ -246,21 +266,32 @@ Pearson's r.
   A constant σ gives the same a and b as no σ, with σa, σb and χ² from σ.
 * **Without σy:** equal weights; as in NR, σa and σb are scaled by
   σ_est = √(χ²/ν), the scatter of the residuals. Q doesn't apply (needs N ≥ 3).
+* **With σx (and σy):** each point counts with its effective variance
+  σᵢ² = σyᵢ² + b²σxᵢ², and the line minimising χ² = Σ (yᵢ − a − b·xᵢ)²/σᵢ² is
+  found by a scan over all slopes and York's iteration (York et al. 2004,
+  *Am. J. Phys.* 72, 367; NR §15.3 `fitexy`). σa, σb and cov(a, b) are York's
+  (equal to ODR's unscaled covariance); χ² and Q as with σy. With σx only, y is
+  taken as exact. Some papers quote York's σa, σb multiplied by √(χ²/ν);
+  carcará gives them unscaled, from the σ entered.
 * Pearson's r is always computed without weights.
 
 The formulas use the spreadsheet function
-`LINFIT(x; y; [σy]; "quantity")`, which can also be typed directly:
+`LINFIT(x; y; [σy]; "quantity")`, or `LINFIT(x; y; σy; σx; "quantity")` with
+uncertainties in x, which can also be typed directly:
 
 ```
 =LINFIT($A$2:$A$8; $B$2:$B$8; $C$2:$C$8; "b")    slope, σy from a column
 =LINFIT(A2:A8; B2:B8; 0.3; "sb")                 σ of the slope, constant σy
 =LINFIT(A2:A8; B2:B8; "a")                       intercept, no σy
+=LINFIT(A2:A8; B2:B8; C2:C8; D2:D8; "b")         slope, σy and σx from columns
+=LINFIT(A2:A8; B2:B8; 0; 0.05; "b")              slope, y exact, σx = 0.05
 ```
 
 Quantities: `a`, `b`, `sa`, `sb`, `cov`, `rab`, `chi2`, `chi2r`, `dof`, `n`,
-`q`, `sy`, `r`. x, y and σy ranges are paired cell by cell: blank rows are
-ignored, rows with text or errors are left out, and σy must be > 0 for every
-point used (otherwise `#NUM!`).
+`q`, `sy`, `r`. x, y, σy and σx ranges are paired cell by cell: blank rows are
+ignored and rows with text or errors are left out. Without σx, σy must be > 0
+for every point used; with σx, each point needs σy > 0 or σx > 0, and no σ may
+be negative (otherwise `#NUM!`). See `docs/functions.md` for details.
 
 ### Text in cells
 Text that doesn't fit runs over into empty cells to its right, as in Excel.
@@ -331,11 +362,13 @@ window doesn't.
   them back, with no GUI code (the CSV side is in `sheet.rs`:
   `to_csv_with`, `load_text_with_graphs`).
 * `src/nlfit.rs`: fit of a function typed by the user (Levenberg–Marquardt,
-  NR §15.5, numerical derivatives), with no GUI code. The function is parsed
-  by `formula.rs` in its fit mode (`parse_fit`: names are variables, not
-  cells). Tests compare against the straight-line fit and SciPy's `curve_fit`.
-* `src/regress.rs`: straight-line fit (NR §15.2) and incomplete gamma Q, with
-  no GUI code. Tests compare against closed-form formulas and NumPy/SciPy.
+  NR §15.5, numerical derivatives; effective variance with σx), with no GUI
+  code. The function is parsed by `formula.rs` in its fit mode (`parse_fit`:
+  names are variables, not cells). Tests compare against the straight-line
+  fit, SciPy's `curve_fit` and, with σx, SciPy's `least_squares`.
+* `src/regress.rs`: straight-line fit (NR §15.2; York's method with σx) and
+  incomplete gamma Q, with no GUI code. Tests compare against closed-form
+  formulas, NumPy/SciPy and York's benchmark data (checked with SciPy's ODR).
 * `src/regdialog.rs`: regression dialog and the results table.
 * `src/main.rs`: FLTK window, grid drawing, keyboard and mouse handling, undo.
 

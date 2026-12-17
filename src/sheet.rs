@@ -662,6 +662,45 @@ mod tests {
         assert_eq!(num(&sh, "E7"), 5.0);
     }
 
+    #[test]
+    fn linfit_with_sigma_x() {
+        let mut sh = Sheet::new();
+        let y = [2.9, 5.2, 6.8, 9.3, 10.9, 13.4];
+        let s = [0.2, 0.3, 0.2, 0.4, 0.3, 0.5];
+        let mut items = Vec::new();
+        for i in 0..6 {
+            items.push((CellRef::new(i + 1, 0), (i + 1).to_string()));
+            items.push((CellRef::new(i + 1, 1), y[i].to_string()));
+            items.push((CellRef::new(i + 1, 2), s[i].to_string()));
+            items.push((CellRef::new(i + 1, 3), "0.1".to_string()));
+        }
+        sh.set_many(items);
+        // reference: York's iteration run separately (scipy.odr agrees to 1e-8)
+        sh.set(r("F1"), "=LINFIT(A2:A7; B2:B7; C2:C7; D2:D7; \"b\")");
+        sh.set(r("F2"), "=LINFIT(A2:A7; B2:B7; C2:C7; 0.1; \"b\")"); // constant σx, same thing
+        sh.set(r("F3"), "=LINFIT(A2:A7; B2:B7; C2:C7; D2:D7; \"sb\")");
+        sh.set(r("F4"), "=LINFIT(A2:A7; B2:B7; C2:C7; D2:D7; \"q\")");
+        sh.set(r("F5"), "=LINFIT(A2:A7; B2:B7; C2:C7; D2:D7; \"sy\")"); // weighted: #N/A
+        sh.set(r("F6"), "=LINFIT(A2:A7; B2:B7; C2:C7; 0; \"b\")"); // σx = 0: the ordinary fit
+        sh.set(r("F7"), "=LINFIT(A2:A7; B2:B7; 0; D2:D7; \"b\")"); // σx only
+        sh.set(r("F8"), "=LINFIT(A2:A7; B2:B7; 0; 0; \"b\")"); // no σ at all
+        sh.set(r("F9"), "=LINFIT(A2:A7; B2:B7; C2:C7; D2:D6; \"b\")"); // σx range too short
+        assert!((num(&sh, "F1") - 2.043162289166355).abs() < 1e-9);
+        assert!((num(&sh, "F2") - 2.043162289166355).abs() < 1e-9);
+        assert!((num(&sh, "F3") - 0.09052666707580631).abs() < 1e-9);
+        assert!((num(&sh, "F4") - 0.7758234257695651).abs() < 1e-9);
+        assert_eq!(sh.get(r("F5")), Value::Error(ErrKind::Na));
+        assert!((num(&sh, "F6") - 2.033748579).abs() < 1e-8);
+        assert!((num(&sh, "F7") - 2.066805362921869).abs() < 1e-9);
+        assert_eq!(sh.get(r("F8")), Value::Error(ErrKind::Num));
+        assert_eq!(sh.get(r("F9")), Value::Error(ErrKind::Value));
+        // with σx, a σy of 0 at one point is fine; a negative σx is not
+        sh.set(r("C3"), "0");
+        assert!(matches!(sh.get(r("F1")), Value::Number(_)));
+        sh.set(r("D3"), "-0.1");
+        assert_eq!(sh.get(r("F1")), Value::Error(ErrKind::Num));
+    }
+
     /// Every example in docs/functions.md must give the result shown there.
     /// A table row is an example when one cell holds just `=formula` and the
     /// next cell holds the expected display (text in parentheses = no check).
@@ -716,7 +755,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 47, "number of examples checked in docs/functions.md");
+        assert_eq!(checked, 51, "number of examples checked in docs/functions.md");
     }
 
     /// Copy → paste must give back exactly what was copied, whatever the

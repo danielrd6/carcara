@@ -6,6 +6,13 @@
 //!   inverse of the curvature matrix, and Q = Q(ν/2, χ²/2), ν = N − M.
 //! * Without σy: equal weights, and as in the straight-line fit the
 //!   covariance is scaled by χ²/ν (the scatter of the residuals); no Q.
+//! * With σx (effective variance, Orear 1982): each point's σ is
+//!   σᵢ² = σyᵢ² + (f′(xᵢ)·σxᵢ)², the y uncertainty plus the x uncertainty
+//!   carried through the slope of f at that point (σy = 0 allowed: y exact).
+//!   Since σᵢ changes with the parameters, the fit works on the residuals
+//!   rᵢ = (yᵢ − f(xᵢ))/σᵢ and their derivatives with the σᵢ included, so it
+//!   minimises χ² = Σ rᵢ² itself. For a straight line this is the York line
+//!   of `regress`, with the same σ. f′(x) is a numerical derivative.
 //!
 //! No GUI code. The function is parsed by the spreadsheet's formula engine
 //! (`formula::parse_fit`), so it has the same functions and operators.
@@ -94,20 +101,27 @@ pub struct NlFit {
     pub chi2: f64,
     /// Degrees of freedom N − M.
     pub dof: usize,
-    /// Goodness of fit; only with σy and ν > 0.
+    /// Goodness of fit; only with σ (y or x) and ν > 0.
     pub q: Option<f64>,
+    /// Fitted with uncertainties (σy, σx or both).
     pub weighted: bool,
+    /// Fitted with uncertainties in x (effective variance).
+    pub with_x: bool,
     pub iterations: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NlError {
-    /// Fewer points than needed: M with σy, M + 1 without.
+    /// Fewer points than needed: M with σ, M + 1 without.
     TooFew,
-    /// σy missing or ≤ 0 for some point.
+    /// A σ < 0 or not finite, or a point with no uncertainty: σy ≤ 0
+    /// without σx, σy = σx = 0 with it.
     BadSigma,
     /// f can't be calculated at this x with the initial values.
     Eval(f64),
+    /// With σx and σy = 0 at this x, f is flat there with the initial
+    /// values, so the point has no uncertainty at all.
+    Flat(f64),
     /// The parameters can't be told apart: some don't change f at all, or
     /// two of them only appear as a combination (as a and b in a·b·x).
     Singular,
@@ -117,71 +131,124 @@ pub enum NlError {
 
 const MAX_ITER: usize = 1000;
 
-/// Fit `model` to the points (x, y), weighted by `sig` if given, starting
-/// from the parameter values `p0`.
-pub fn fit(model: &Model, x: &[f64], y: &[f64], sig: Option<&[f64]>, p0: &[f64]) -> Result<NlFit, NlError> {
+/// Fit `model` to the points (x, y), weighted by `sy` and/or `sx` if given,
+/// starting from the parameter values `p0`.
+///
+/// With σx, χ² can have more than one minimum even for a straight line
+/// (NR §15.3), and a start far away may end in the wrong one. So the fit
+/// first ignores σx (the ordinary fit from `p0`, which for a function
+/// linear in its parameters has a single minimum) and starts the fit with
+/// σx from its result; from `p0` itself only if that fails.
+pub fn fit(model: &Model, x: &[f64], y: &[f64], sy: Option<&[f64]>, sx: Option<&[f64]>, p0: &[f64]) -> Result<NlFit, NlError> {
+    if sx.is_none() {
+        return fit_from(model, x, y, sy, None, p0);
+    }
+    // the ordinary fit needs σy > 0 everywhere; otherwise unweighted
+    let sy_pre = sy.filter(|s| s.iter().all(|v| *v > 0.0));
+    if let Ok(pre) = fit_from(model, x, y, sy_pre, None, p0) {
+        if let Ok(f) = fit_from(model, x, y, sy, sx, &pre.p) {
+            return Ok(f);
+        }
+    }
+    fit_from(model, x, y, sy, sx, p0)
+}
+
+fn fit_from(model: &Model, x: &[f64], y: &[f64], sy: Option<&[f64]>, sx: Option<&[f64]>, p0: &[f64]) -> Result<NlFit, NlError> {
     let (n, m) = (x.len(), model.params.len());
     assert_eq!(p0.len(), m);
-    let weighted = sig.is_some();
+    let with_x = sx.is_some();
+    let weighted = sy.is_some() || with_x;
     if n < m + usize::from(!weighted) || n == 0 {
         return Err(NlError::TooFew);
     }
-    if let Some(s) = sig {
-        if s.iter().any(|v| !(*v > 0.0 && v.is_finite())) {
+    for s in [sy, sx].into_iter().flatten() {
+        if s.len() != n || s.iter().any(|v| !(*v >= 0.0 && v.is_finite())) {
             return Err(NlError::BadSigma);
         }
     }
-    let w = |i: usize| sig.map_or(1.0, |s| 1.0 / (s[i] * s[i]));
+    let sy_at = |i: usize| sy.map_or(if with_x { 0.0 } else { 1.0 }, |s| s[i]);
+    let sx_at = |i: usize| sx.map_or(0.0, |s| s[i]);
+    if (0..n).any(|i| sy_at(i) <= 0.0 && sx_at(i) <= 0.0) {
+        return Err(NlError::BadSigma);
+    }
     for &xi in x {
         if model.eval(xi, p0).is_none() {
             return Err(NlError::Eval(xi));
         }
     }
+
+    // step for f′(x): a small fraction of the size of the x values
+    let xscale = x.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let hx = if xscale > 0.0 { 1e-5 * xscale } else { 1e-5 };
+    let slope = |xi: f64, f: f64, p: &[f64]| -> Option<f64> {
+        match (model.eval(xi + hx, p), model.eval(xi - hx, p)) {
+            (Some(u), Some(d)) => Some((u - d) / (2.0 * hx)),
+            (Some(u), None) => Some((u - f) / hx),
+            (None, Some(d)) => Some((f - d) / hx),
+            (None, None) => None,
+        }
+    };
+    // residual (yᵢ − f)/σᵢ at point i; None where it can't be calculated
+    // (or σᵢ = 0: σy = 0 and f flat with σx)
+    let resid = |i: usize, p: &[f64]| -> Option<f64> {
+        let f = model.eval(x[i], p)?;
+        let s2 = if with_x {
+            let d = slope(x[i], f, p)? * sx_at(i);
+            sy_at(i).powi(2) + d * d
+        } else {
+            sy_at(i).powi(2)
+        };
+        (s2 > 0.0 && s2.is_finite()).then(|| (y[i] - f) / s2.sqrt())
+    };
+    if with_x {
+        if let Some(i) = (0..n).find(|&i| resid(i, p0).is_none()) {
+            return Err(NlError::Flat(x[i]));
+        }
+    }
     let chi2_of = |p: &[f64]| -> f64 {
         let mut c = 0.0;
         for i in 0..n {
-            match model.eval(x[i], p) {
-                Some(f) => c += (y[i] - f).powi(2) * w(i),
+            match resid(i, p) {
+                Some(r) => c += r * r,
                 None => return f64::INFINITY,
             }
         }
         c
     };
 
-    // curvature matrix α = JᵀWJ and β = JᵀW(y − f) (NR mrqcof). The step
-    // for ∂f/∂pⱼ follows the largest size pⱼ has had (`scale`), not its
-    // current value: a parameter heading to zero would otherwise get a step
-    // too small to change f at all, as `a` in a + b·x.
+    // curvature matrix α = JᵀJ and β = −Jᵀr, J = ∂r/∂p (NR mrqcof, written
+    // for residuals so that σᵢ may depend on p). The step for ∂/∂pⱼ follows
+    // the largest size pⱼ has had (`scale`), not its current value: a
+    // parameter heading to zero would otherwise get a step too small to
+    // change f at all, as `a` in a + b·x.
     let coefs = |p: &[f64], scale: &[f64]| -> Option<(Vec<Vec<f64>>, Vec<f64>)> {
         let mut alpha = vec![vec![0.0; m]; m];
         let mut beta = vec![0.0; m];
-        let mut dyda = vec![0.0; m];
+        let mut g = vec![0.0; m]; // −∂rᵢ/∂pⱼ
         let mut q = p.to_vec();
         for i in 0..n {
-            let f = model.eval(x[i], p)?;
+            let r = resid(i, p)?;
             for j in 0..m {
                 // central difference, falling back to one side near a
-                // place where f can't be calculated
+                // place where r can't be calculated
                 let h = if scale[j] > 0.0 { 1e-6 * scale[j] } else { 1e-6 };
                 q[j] = p[j] + h;
-                let up = model.eval(x[i], &q);
+                let up = resid(i, &q);
                 q[j] = p[j] - h;
-                let down = model.eval(x[i], &q);
+                let down = resid(i, &q);
                 q[j] = p[j];
-                dyda[j] = match (up, down) {
+                g[j] = -match (up, down) {
                     (Some(u), Some(d)) => (u - d) / (2.0 * h),
-                    (Some(u), None) => (u - f) / h,
-                    (None, Some(d)) => (f - d) / h,
+                    (Some(u), None) => (u - r) / h,
+                    (None, Some(d)) => (r - d) / h,
                     (None, None) => return None,
                 };
             }
-            let (wi, dy) = (w(i), y[i] - f);
             for j in 0..m {
-                let wt = dyda[j] * wi;
                 for k in 0..=j {
-                    alpha[j][k] += wt * dyda[k];
+                    alpha[j][k] += g[j] * g[k];
                 }
-                beta[j] += dy * wt;
+                beta[j] += r * g[j];
             }
         }
         for j in 1..m {
@@ -248,7 +315,7 @@ pub fn fit(model: &Model, x: &[f64], y: &[f64], sig: Option<&[f64]>, p0: &[f64])
     if sp.iter().any(|s| !s.is_finite()) {
         return Err(NlError::Singular);
     }
-    Ok(NlFit { p, sp, cov, chi2, dof, q, weighted, iterations })
+    Ok(NlFit { p, sp, cov, chi2, dof, q, weighted, with_x, iterations })
 }
 
 /// Cholesky factor of a symmetric matrix after scaling it to unit diagonal
@@ -353,7 +420,7 @@ mod tests {
         for sig in [Some(&s[..]), None] {
             let d = crate::regress::Data { x: x.to_vec(), y: y.to_vec(), sig: sig.map(|v| v.to_vec()), ..Default::default() };
             let l = crate::regress::fit(&d).unwrap();
-            let f = fit(&m, &x, &y, sig, &[0.0, 0.0]).unwrap();
+            let f = fit(&m, &x, &y, sig, None, &[0.0, 0.0]).unwrap();
             assert!(close(f.p[0], l.a, 1e-7) && close(f.p[1], l.b, 1e-7), "{:?} vs {:?}", f.p, (l.a, l.b));
             assert!(close(f.sp[0], l.sa, 1e-6) && close(f.sp[1], l.sb, 1e-6));
             assert!(close(f.cov[0][1], l.cov, 1e-6));
@@ -374,7 +441,7 @@ mod tests {
         let y = [10.2, 6.0, 3.9, 2.2, 1.6, 0.8, 0.55, 0.3];
         let s = [0.3, 0.2, 0.2, 0.1, 0.1, 0.05, 0.05, 0.05];
         let m = Model::parse("A*exp(-x/tau)").unwrap();
-        let f = fit(&m, &x, &y, Some(&s), &[1.0, 1.0]).unwrap();
+        let f = fit(&m, &x, &y, Some(&s), None, &[1.0, 1.0]).unwrap();
         assert!(f.weighted && f.dof == 6);
         let expect = [10.086373500781281, 2.0214382153111905, 0.2353417953561953, 0.03744030770486578, 7.761621223781706, 0.2560929390824066];
         assert!(close(f.p[0], expect[0], 1e-6) && close(f.p[1], expect[1], 1e-6), "{:?}", f.p);
@@ -387,19 +454,19 @@ mod tests {
     fn problems() {
         let m = Model::parse("a + b*x").unwrap();
         let (x, y) = ([1.0, 2.0], [1.0, 2.0]);
-        assert_eq!(fit(&m, &x, &y, None, &[1.0, 1.0]).unwrap_err(), NlError::TooFew);
-        assert!(fit(&m, &x, &y, Some(&[0.1, 0.1]), &[1.0, 1.0]).is_ok());
-        assert_eq!(fit(&m, &x, &y, Some(&[0.1, 0.0]), &[1.0, 1.0]).unwrap_err(), NlError::BadSigma);
+        assert_eq!(fit(&m, &x, &y, None, None, &[1.0, 1.0]).unwrap_err(), NlError::TooFew);
+        assert!(fit(&m, &x, &y, Some(&[0.1, 0.1]), None, &[1.0, 1.0]).is_ok());
+        assert_eq!(fit(&m, &x, &y, Some(&[0.1, 0.0]), None, &[1.0, 1.0]).unwrap_err(), NlError::BadSigma);
         // a and b only appear as their product
         let m = Model::parse("a*b*x").unwrap();
         let (x, y) = ([1.0, 2.0, 3.0, 4.0], [2.0, 4.1, 5.9, 8.0]);
-        assert_eq!(fit(&m, &x, &y, None, &[1.0, 1.0]).unwrap_err(), NlError::Singular);
+        assert_eq!(fit(&m, &x, &y, None, None, &[1.0, 1.0]).unwrap_err(), NlError::Singular);
         // can't be calculated at the start
         let m = Model::parse("ln(x - c)").unwrap();
-        assert_eq!(fit(&m, &x, &y, None, &[2.0]).unwrap_err(), NlError::Eval(1.0));
+        assert_eq!(fit(&m, &x, &y, None, None, &[2.0]).unwrap_err(), NlError::Eval(1.0));
         // a perfect fit stops at once and gives zero uncertainties
         let m = Model::parse("c*x").unwrap();
-        let f = fit(&m, &x, &[2.0, 4.0, 6.0, 8.0], None, &[2.0]).unwrap();
+        let f = fit(&m, &x, &[2.0, 4.0, 6.0, 8.0], None, None, &[2.0]).unwrap();
         assert_eq!((f.p[0], f.sp[0], f.chi2), (2.0, 0.0, 0.0));
     }
 
@@ -409,10 +476,10 @@ mod tests {
         let x = [1.0, 2.0, 3.0, 4.0, 5.0];
         let m = Model::parse("G*x + c").unwrap();
         let y: Vec<f64> = x.iter().map(|v| 6.674e-11 * v + 2.0e-11).collect();
-        let f = fit(&m, &x, &y, Some(&[1e-14; 5]), &[1e-10, 0.0]).unwrap();
+        let f = fit(&m, &x, &y, Some(&[1e-14; 5]), None, &[1e-10, 0.0]).unwrap();
         assert!(close(f.p[0], 6.674e-11, 1e-6) && close(f.p[1], 2.0e-11, 1e-5), "{:?}", f.p);
         let y: Vec<f64> = x.iter().map(|v| 3.0e8 * v + 1.0e9).collect();
-        let f = fit(&m, &x, &y, Some(&[1e3; 5]), &[1.0, 1.0]).unwrap();
+        let f = fit(&m, &x, &y, Some(&[1e3; 5]), None, &[1.0, 1.0]).unwrap();
         assert!(close(f.p[0], 3.0e8, 1e-9) && close(f.p[1], 1.0e9, 1e-9), "{:?}", f.p);
     }
 
@@ -422,7 +489,74 @@ mod tests {
         let x: Vec<f64> = (0..30).map(|i| i as f64 * 0.2).collect();
         let y: Vec<f64> = x.iter().map(|v| 2.0 * (1.5 * v + 0.3).sin()).collect();
         let m = Model::parse("A*sin(w*x + phi)").unwrap();
-        let f = fit(&m, &x, &y, None, &[1.5, 1.4, 0.0]).unwrap();
+        let f = fit(&m, &x, &y, None, None, &[1.5, 1.4, 0.0]).unwrap();
         assert!(close(f.p[0], 2.0, 1e-8) && close(f.p[1], 1.5, 1e-8) && close(f.p[2], 0.3, 1e-7), "{:?}", f.p);
+    }
+
+    /// Effective variance on a straight line is the York fit of `regress`
+    /// (York's 1966 data for Pearson's points).
+    #[test]
+    fn errors_in_x_straight_line_agrees_with_york() {
+        let x = [0.0, 0.9, 1.8, 2.6, 3.3, 4.4, 5.2, 6.1, 6.5, 7.4];
+        let y = [5.9, 5.4, 4.4, 4.6, 3.5, 3.7, 2.8, 2.8, 2.4, 1.5];
+        let sx: Vec<f64> = [1000.0, 1000.0, 500.0, 800.0, 200.0, 80.0, 60.0, 20.0, 1.8, 1.0].iter().map(|w: &f64| 1.0 / w.sqrt()).collect();
+        let sy: Vec<f64> = [1.0, 1.8, 4.0, 8.0, 20.0, 20.0, 70.0, 70.0, 100.0, 500.0].iter().map(|w: &f64| 1.0 / w.sqrt()).collect();
+        let d = crate::regress::Data { x: x.to_vec(), y: y.to_vec(), sig: Some(sy.clone()), sx: Some(sx.clone()), ..Default::default() };
+        let l = crate::regress::fit(&d).unwrap();
+        let m = Model::parse("a + b*x").unwrap();
+        let f = fit(&m, &x, &y, Some(&sy), Some(&sx), &[1.0, 1.0]).unwrap();
+        assert!(f.weighted && f.with_x && f.dof == 8);
+        assert!(close(f.p[0], l.a, 1e-7) && close(f.p[1], l.b, 1e-7), "{:?} vs {:?}", f.p, (l.a, l.b));
+        assert!(close(f.sp[0], l.sa, 1e-5) && close(f.sp[1], l.sb, 1e-5), "{:?} vs {:?}", f.sp, (l.sa, l.sb));
+        assert!(close(f.cov[0][1], l.cov, 1e-5));
+        assert!(close(f.chi2, l.chi2, 1e-9) && close(f.q.unwrap(), l.q.unwrap(), 1e-8));
+        // σx only (y exact) works too, with σy left out
+        let lx = crate::regress::fit(&crate::regress::Data { x: x.to_vec(), y: y.to_vec(), sx: Some(sx.clone()), ..Default::default() }).unwrap();
+        let fx = fit(&m, &x, &y, None, Some(&sx), &[1.0, 1.0]).unwrap();
+        // (LM stops within a tiny fraction of σ of the minimum)
+        assert!((fx.p[0] - lx.a).abs() < 1e-4 * lx.sa && (fx.p[1] - lx.b).abs() < 1e-4 * lx.sb, "{:?} vs {:?}", fx, lx);
+        assert!(close(fx.sp[1], lx.sb, 1e-5) && close(fx.chi2, lx.chi2, 1e-9));
+        // from a start that alone would end in the other minimum of χ²
+        // (b ≈ +0.25, χ² ≈ 231), the fit still finds the right one
+        let f = fit(&m, &x, &y, Some(&sy), Some(&sx), &[1.0, 5.0]).unwrap();
+        assert!(close(f.p[1], l.b, 1e-7) && close(f.chi2, l.chi2, 1e-9));
+    }
+
+    /// A curve: checked against scipy.optimize.least_squares on the residuals
+    /// (y − f)/√(σy² + (f′σx)²) with the exact f′, covariance (JᵀJ)⁻¹.
+    #[test]
+    fn errors_in_x_exponential_decay() {
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let y = [10.2, 6.0, 3.9, 2.2, 1.6, 0.8, 0.55, 0.3];
+        let sy = [0.3, 0.2, 0.2, 0.1, 0.1, 0.05, 0.05, 0.05];
+        let sx = [0.1; 8];
+        let m = Model::parse("A*exp(-x/tau)").unwrap();
+        let f = fit(&m, &x, &y, Some(&sy), Some(&sx), &[1.0, 1.0]).unwrap();
+        assert!(close(f.p[0], 10.126491555519433, 1e-6) && close(f.p[1], 2.026305838875374, 1e-6), "{:?}", f.p);
+        assert!(close(f.sp[0], 0.42280379722205125, 1e-4) && close(f.sp[1], 0.053905131948357825, 1e-4), "{:?}", f.sp);
+        assert!(close(f.cov[0][1], -0.017637567786367193, 1e-4));
+        assert!(close(f.chi2, 4.631645052265822, 1e-6) && close(f.q.unwrap(), 0.5918473276499492, 1e-5));
+        // the x errors make each point less certain: larger σ, smaller χ²
+        let g = fit(&m, &x, &y, Some(&sy), None, &[1.0, 1.0]).unwrap();
+        assert!(f.sp[0] > g.sp[0] && f.sp[1] > g.sp[1] && f.chi2 < g.chi2);
+        // σx = 0 everywhere is the ordinary fit
+        let z = fit(&m, &x, &y, Some(&sy), Some(&[0.0; 8]), &[1.0, 1.0]).unwrap();
+        for j in 0..2 {
+            assert!(close(z.p[j], g.p[j], 1e-8) && close(z.sp[j], g.sp[j], 1e-6));
+        }
+    }
+
+    #[test]
+    fn errors_in_x_problems() {
+        let (x, y) = ([1.0, 2.0, 3.0], [2.0, 2.1, 1.9]);
+        let m = Model::parse("c").unwrap();
+        // y exact and f flat: no uncertainty anywhere
+        assert_eq!(fit(&m, &x, &y, None, Some(&[0.1; 3]), &[1.0]).unwrap_err(), NlError::Flat(1.0));
+        // a point with σy = σx = 0, or a negative σ
+        let m = Model::parse("a + b*x").unwrap();
+        assert_eq!(fit(&m, &x, &y, Some(&[0.1, 0.0, 0.1]), Some(&[0.0, 0.0, 0.1]), &[1.0, 1.0]).unwrap_err(), NlError::BadSigma);
+        assert_eq!(fit(&m, &x, &y, Some(&[0.1; 3]), Some(&[0.1, -0.1, 0.1]), &[1.0, 1.0]).unwrap_err(), NlError::BadSigma);
+        // with σx two points are enough for a line, as with σy
+        assert!(fit(&m, &x[..2], &y[..2], None, Some(&[0.1; 2]), &[1.0, 1.0]).is_ok());
     }
 }

@@ -47,6 +47,7 @@ pub(crate) fn fit_problem_text(p: &FitProblem, lang: Lang) -> String {
         FitProblem::Model(ModelError::NoParams) => t.g_fit_noparams.to_string(),
         FitProblem::Model(ModelError::TooMany(_)) => t.g_fit_toomany.replace("{}", &nlfit::MAX_PARAMS.to_string()),
         FitProblem::Eval(x) => t.g_fit_eval.replace("{}", &crate::formula::format_number(*x)),
+        FitProblem::Flat(x) => t.g_fit_flat.replace("{}", &crate::formula::format_number(*x)),
         FitProblem::Singular => t.g_fit_singular.to_string(),
         FitProblem::NoConvergence => t.g_fit_noconv.to_string(),
     }
@@ -754,8 +755,13 @@ pub fn fit_dialog(st: &St, spec: &PlotSpec, sel: usize) -> Option<Vec<Option<Fit
                 Ok(Some(m)) => {
                     let mut msg = t.g_points.replace("{}", &pts.len().to_string());
                     msg += " · ";
-                    msg += if se.ey != ErrSpec::None { t.g_fit_weighted } else { t.g_fit_unweighted };
-                    match plot::fit_series(&pts, se.ey, &m) {
+                    msg += match (se.ey != ErrSpec::None, se.ex != ErrSpec::None) {
+                        (true, true) => t.g_fit_weighted_xy,
+                        (false, true) => t.g_fit_weighted_x,
+                        (true, false) => t.g_fit_weighted,
+                        (false, false) => t.g_fit_unweighted,
+                    };
+                    match plot::fit_series(&pts, se.ex, se.ey, &m) {
                         Ok(f) => {
                             let pm: Vec<String> =
                                 (0..f.names.len()).map(|k| format!("{} = {}", f.names[k], plot::value_pm(f.values[k], f.sigmas[k]))).collect();
@@ -931,7 +937,7 @@ pub fn draw_graph(sheet: &Sheet, spec: &PlotSpec, lang: Lang, x: i32, y: i32, w:
     let all: Vec<Point> = data.iter().flatten().copied().collect();
     // fits of the data sets that have one, from the plotted points
     let fits: Vec<Option<Result<FitResult, FitProblem>>> =
-        spec.series.iter().zip(&data).map(|(s, pts)| s.fit.as_ref().map(|m| plot::fit_series(pts, s.ey, m))).collect();
+        spec.series.iter().zip(&data).map(|(s, pts)| s.fit.as_ref().map(|m| plot::fit_series(pts, s.ex, s.ey, m))).collect();
 
     // title
     let mut top = y + 12;

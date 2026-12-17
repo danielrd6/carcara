@@ -708,7 +708,7 @@ fn build_menu(st: &St, ui: &Ui) {
     add(&mut menu, format!("{}/{}", t.m_help, t.m_formulas), Shortcut::None, n, |s, _| {
         let list: Vec<String> = formula::FUNCTIONS.chunks(9).map(|c| c.join(", ")).collect();
         let mut msg = s.lang.t().help.replace("{}", &list.join(",\n"));
-        msg += &format!("\n\nLINFIT(x; y; [σy]; \"…\"):  {}", regress::QUANTITIES.join(", "));
+        msg += &format!("\n\nLINFIT(x; y; [σy; [σx]]; \"…\"):  {}", regress::QUANTITIES.join(", "));
         info(s, &msg);
     });
     menu.redraw();

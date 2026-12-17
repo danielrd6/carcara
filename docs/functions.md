@@ -159,11 +159,14 @@ accepted. Other text gives `#VALUE!`.
 
 ```
 LINFIT(x; y; [σy]; "quantity")
+LINFIT(x; y; σy; σx; "quantity")
 ```
 
-Fits the straight line **y = a + b·x** by least squares, as in Numerical
-Recipes §15.2, and returns one quantity of the fit. This is the function behind
-*Análise → Regressão linear*, which writes a whole table of them.
+Fits the straight line **y = a + b·x** by least squares and returns one
+quantity of the fit. This is the function behind *Análise → Regressão linear*,
+which writes a whole table of them. With uncertainties in y only (or none) the
+fit is the one of Numerical Recipes §15.2; with uncertainties in x as well, see
+[Errors in x and y](#errors-in-x-and-y) below.
 
 * `x`, `y`: ranges with the same number of cells, paired cell by cell. A row
   is used when both cells hold numbers. Blank rows are ignored, and rows with
@@ -174,6 +177,9 @@ Recipes §15.2, and returns one quantity of the fit. This is the function behind
   * a single number, the same σ for every point;
   * left out, for no uncertainties: all points weigh the same, and the
     uncertainties of a and b come from the scatter of the points.
+* `σx` (optional, 5-argument form only): the uncertainty of each x, as a range
+  of the same size or a single number. In this form σy must be given too; write
+  `0` for σy when y is exact and only x is uncertain.
 * `"quantity"`: which result to return, in quotes:
 
 | Quantity | Meaning |
@@ -187,11 +193,11 @@ Recipes §15.2, and returns one quantity of the fit. This is the function behind
 | `"dof"` | Degrees of freedom, ν = N − 2. |
 | `"chi2"` | χ², the sum of ((y − a − b·x) / σ)². Without σy, the sum of squared residuals. |
 | `"chi2r"` | χ²/ν. |
-| `"q"` | Goodness of fit: the probability of a χ² at least this large if the line and the σ are right. Only with σy; otherwise `#N/A`. |
-| `"sy"` | Estimated σ of the y values, √(χ²/ν). Only without σy; otherwise `#N/A`. |
+| `"q"` | Goodness of fit: the probability of a χ² at least this large if the line and the σ are right. Only with σy (or σx); otherwise `#N/A`. |
+| `"sy"` | Estimated σ of the y values, √(χ²/ν). Only without any σ; otherwise `#N/A`. |
 | `"r"` | Pearson correlation coefficient of x and y (always unweighted). |
 
-It needs at least 2 points with σy and 3 without. All x equal gives
+It needs at least 2 points with σ and 3 without. All x equal gives
 `#DIV/0!`. x and y ranges of different sizes give `#VALUE!`, and an unknown
 quantity gives `#NAME?`.
 
@@ -205,9 +211,42 @@ Examples, with x in A2:A7 (1, 2, …, 6), y in B2:B7 (2.9, 5.2, 6.8, 9.3, 10.9,
 | `=LINFIT(A2:A7; B2:B7; C2:C7; "q")` | 0.6117207293 |
 | `=LINFIT(A2:A7; B2:B7; 0.3; "n")` | 6 |
 | `=LINFIT(A2:A7; B2:B7; "q")` | #N/A (no σy) |
+| `=LINFIT(A2:A7; B2:B7; C2:C7; 0.1; "b")` | 2.043162289 (σx = 0.1 too) |
+| `=LINFIT(A2:A7; B2:B7; C2:C7; 0.1; "sb")` | 0.09052666708 |
+| `=LINFIT(A2:A7; B2:B7; C2:C7; 0.1; "q")` | 0.7758234258 |
+| `=LINFIT(A2:A7; B2:B7; 0; 0.1; "b")` | 2.066805363 (σx only, y exact) |
 
 Use `$` when the formula will be copied, so the ranges stay put:
 `=LINFIT($A$2:$A$7; $B$2:$B$7; $C$2:$C$7; "a")`.
+
+### Errors in x and y
+
+When x is uncertain too, a point is off the line partly because of its x: an
+error σx moves the point sideways, which on a line of slope b looks like an
+error b·σx in y. So each point counts with its **effective variance**
+
+> σᵢ² = σyᵢ² + b²·σxᵢ²
+
+and the fit minimises χ² = Σ (yᵢ − a − b·xᵢ)² / σᵢ². Because σᵢ depends on b,
+this is no longer a simple formula: carcará finds the minimum numerically (a
+scan over the line's angle, then York's iteration, as in York et al. 2004,
+*Am. J. Phys.* 72, 367, and Numerical Recipes §15.3 `fitexy`). The
+uncertainties σa, σb and cov(a, b) are York's; χ², ν = N − 2 and Q are used as
+with σy.
+
+Things worth knowing:
+
+* With σx, a point may have σy = 0 or σx = 0, but not both; any σ that isn't a
+  number ≥ 0 gives `#NUM!`. (Without σx, σy must be > 0, as before.)
+* σx = 0 everywhere gives exactly the fit with σy only.
+* The fit treats x and y alike: swapping the columns (and σx with σy) gives
+  the same line, written as x = −a/b + y/b. A fit with σy only does not.
+* σx only (σy = 0): with y exact, the line is the one that fits x as a
+  function of y.
+* Some references (York 2004, for instance) multiply σa and σb by √(χ²/ν);
+  carcará does not, so that σa and σb come from the σ you entered, as in
+  the other fits.
+* Flat data with σy = 0 (every point's σ would be zero) gives `#NUM!`.
 
 ## Error values
 
@@ -217,7 +256,7 @@ Use `$` when the formula will be copied, so the ranges stay put:
 | `#VALUE!` | Wrong kind of value, e.g. text where a number is needed, or the wrong number of arguments. |
 | `#REF!` | Reference to a cell that doesn't exist, e.g. after filling a formula above row 1. |
 | `#NAME?` | Unknown function name (or `LINFIT` quantity). |
-| `#NUM!` | Invalid numeric result: square root or logarithm of a negative number, overflow, σ ≤ 0 in `LINFIT`, or σ < 0 in `RANDNORM`. |
+| `#NUM!` | Invalid numeric result: square root or logarithm of a negative number, overflow, a point without a σ > 0 in `LINFIT`, or σ < 0 in `RANDNORM`. |
 | `#N/A` | Not available, e.g. `LINFIT`'s `"q"` without σy. |
 | `#PARSE!` | The formula can't be read; the status bar says why. |
 | `#CIRC!` | Circular reference: the formula depends on itself. |
