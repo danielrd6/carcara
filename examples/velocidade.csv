@@ -1,0 +1,35 @@
+x1,x2,Δ x,Δ t,v medio
+90,110,=b2-a2,0.428,=c2/d2
+80,120,=B3-A3,0.863,=C3/D3
+70,130,=B4-A4,1.304,=C4/D4
+60,140,=B5-A5,1.768,=C5/D5
+50,150,=B6-A6,2.277,=C6/D6
+40,160,=B7-A7,2.837,=C7/D7
+30,170,=B8-A8,3.543,=C8/D8
+,,,,
+,,,,
+equação,sqrt(a*xc+a*sqrt(xc^2-(x/2)^2)),,,
+,,,,
+,,,,
+a,14.213,,,
+xc,77.23,,,
+v_aj,=sqrt(2*b14*b15),,,
+
+#carcara graph
+#carcara open=yes
+#carcara title=Velocidade média
+#carcara x_label=Δx (cm)
+#carcara y_label=Velocidade média (cm/s)
+#carcara x_log=no
+#carcara y_log=no
+#carcara series=v medio
+#carcara x=C
+#carcara y=E
+#carcara rows=2-8
+#carcara style=points
+#carcara color=1
+#carcara fit=function
+#carcara function=sqrt(a*xc + a*sqrt(xc^2 - (x/2)^2))
+#carcara initial a=14
+#carcara initial xc=80
+#carcara end
